@@ -103,6 +103,86 @@ extern char **environ;
                                          visibleOnly:(BOOL)visibleOnly
                                        clickableOnly:(BOOL)clickableOnly
                                                error:(NSString * _Nullable * _Nullable)error;
+- (void)mcp_armDeadlineForHandle:(MCPAXQueryHandle *)handle timeout:(NSTimeInterval)timeout label:(NSString *)label;
+- (void)mcp_runCompactAttemptForHandle:(MCPAXQueryHandle *)handle;
+- (void)mcp_scheduleNextCompactRetryForHandle:(MCPAXQueryHandle *)handle;
+- (NSString *)mcp_compactFinalErrorForHandle:(MCPAXQueryHandle *)handle;
+- (void)mcp_runPointAttemptForHandle:(MCPAXQueryHandle *)handle;
+- (void)mcp_scheduleNextPointRetryForHandle:(MCPAXQueryHandle *)handle;
+- (NSString *)mcp_pointFinalErrorForHandle:(MCPAXQueryHandle *)handle;
+@end
+
+static const NSTimeInterval kMCPDefaultAXQueryTimeout = 10.0;
+
+@interface MCPAXQueryHandle ()
+@property (nonatomic, assign) NSTimeInterval deadline;
+// Compact UI query state
+@property (nonatomic, assign) NSInteger maxElements;
+@property (nonatomic, assign) BOOL visibleOnly;
+@property (nonatomic, assign) BOOL clickableOnly;
+// Point query state
+@property (nonatomic, assign) CGPoint point;
+@property (nonatomic, strong) MCPAXQueryContext *context;
+@property (nonatomic, copy) NSString *baseError;
+@property (nonatomic, assign) BOOL attemptedBootstrap;
+@property (nonatomic, strong) NSDictionary *bootstrapResult;
+@property (nonatomic, copy) NSArray<NSNumber *> *retryDelays;
+@property (nonatomic, strong) NSMutableArray<NSString *> *retryErrors;
+@property (nonatomic, assign) NSUInteger attemptIndex;
+@end
+
+@implementation MCPAXQueryHandle {
+    NSLock *_stateLock;
+    BOOL _finished;
+    void (^_completion)(NSDictionary *, NSString *);
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _stateLock = [[NSLock alloc] init];
+        _retryErrors = [NSMutableArray array];
+    }
+    return self;
+}
+
+- (void)mcp_setCompletion:(void (^)(NSDictionary *, NSString *))completion {
+    [_stateLock lock];
+    _completion = [completion copy];
+    [_stateLock unlock];
+}
+
+- (BOOL)mcp_isFinished {
+    [_stateLock lock];
+    BOOL finished = _finished;
+    [_stateLock unlock];
+    return finished;
+}
+
+/// Completes the query at most once. Safe to call from any queue.
+- (void)mcp_finishWithPayload:(NSDictionary *)payload error:(NSString *)error {
+    [_stateLock lock];
+    if (_finished) {
+        [_stateLock unlock];
+        return;
+    }
+    _finished = YES;
+    void (^completion)(NSDictionary *, NSString *) = _completion;
+    _completion = nil;
+    [_stateLock unlock];
+    if (completion) {
+        completion(payload, error);
+    }
+}
+
+- (void)cancel {
+    [self cancelWithReason:@"accessibility query cancelled"];
+}
+
+- (void)cancelWithReason:(NSString *)reason {
+    [self mcp_finishWithPayload:nil error:reason.length > 0 ? reason : @"accessibility query cancelled"];
+}
+
 @end
 
 static id MCPMsgSendObject(id target, SEL selector) {
@@ -730,6 +810,8 @@ static NSDictionary *MCPAXActivateCurrentProcessAXUIClientBootstrap(BOOL sendCur
     return result;
 }
 
+static const NSTimeInterval kMCPCompactSnapshotCacheTTL = 0.25;
+
 @implementation AccessibilityManager {
     dispatch_queue_t _axQueue;
     MCPAXAttributeBridge *_axAttributeBridge;
@@ -737,6 +819,46 @@ static NSDictionary *MCPAXActivateCurrentProcessAXUIClientBootstrap(BOOL sendCur
     MCPAXRemoteContextResolver *_contextResolver;
     MCPUIElementSerializer *_uiElementSerializer;
     MCPUIElementsFacade *_uiElementsFacade;
+    NSDictionary *_compactSnapshotCache;
+    NSTimeInterval _compactSnapshotCacheTime;
+    NSInteger _compactSnapshotCacheMaxElements;
+    BOOL _compactSnapshotCacheVisibleOnly;
+    BOOL _compactSnapshotCacheClickableOnly;
+}
+
+- (void)invalidateCompactUISnapshotCache {
+    @synchronized (self) {
+        _compactSnapshotCache = nil;
+        _compactSnapshotCacheTime = 0;
+    }
+}
+
+- (NSDictionary *)mcp_cachedCompactSnapshotForHandle:(MCPAXQueryHandle *)handle {
+    @synchronized (self) {
+        if (!_compactSnapshotCache) return nil;
+        if (_compactSnapshotCacheMaxElements != handle.maxElements ||
+            _compactSnapshotCacheVisibleOnly != handle.visibleOnly ||
+            _compactSnapshotCacheClickableOnly != handle.clickableOnly) {
+            return nil;
+        }
+        if ([NSDate timeIntervalSinceReferenceDate] - _compactSnapshotCacheTime > kMCPCompactSnapshotCacheTTL) {
+            return nil;
+        }
+        NSMutableDictionary *copy = [_compactSnapshotCache mutableCopy];
+        copy[@"compactCacheHit"] = @YES;
+        return copy;
+    }
+}
+
+- (void)mcp_storeCompactSnapshot:(NSDictionary *)payload forHandle:(MCPAXQueryHandle *)handle {
+    if (![payload isKindOfClass:[NSDictionary class]]) return;
+    @synchronized (self) {
+        _compactSnapshotCache = [payload copy];
+        _compactSnapshotCacheTime = [NSDate timeIntervalSinceReferenceDate];
+        _compactSnapshotCacheMaxElements = handle.maxElements;
+        _compactSnapshotCacheVisibleOnly = handle.visibleOnly;
+        _compactSnapshotCacheClickableOnly = handle.clickableOnly;
+    }
 }
 
 + (instancetype)sharedInstance {
@@ -765,73 +887,13 @@ static NSDictionary *MCPAXActivateCurrentProcessAXUIClientBootstrap(BOOL sendCur
                 if (error) *error = @"AccessibilityManager unavailable";
                 return nil;
             }
-            NSString *directError = nil;
-            NSDictionary *element = [self directAXElementAtPoint:point
-                                                             pid:context.pid
-                                                       contextId:context.contextId
-                                                       displayId:context.displayId
-                                                           error:&directError];
-            if (element) {
-                if (error) *error = nil;
-                return element;
-            }
-
-            if (MCPEnableAXUIClientBootstrap &&
-                [self shouldAttemptAXUIClientBootstrapForContext:context]) {
-                NSDictionary *bootstrapResult = [self activateVoiceOverRuntimeForContext:context
-                                                                                  reason:@"hit_test_retry"];
-                if ([bootstrapResult[@"ok"] boolValue]) {
-                    NSArray<NSNumber *> *retryDelays = @[@0.15, @0.45, @0.9, @1.5];
-                    NSMutableArray<NSString *> *retryErrors = [NSMutableArray array];
-                    NSUInteger attemptIndex = 0;
-                    for (NSNumber *delayNumber in retryDelays) {
-                        attemptIndex++;
-                        NSTimeInterval retryDelay = [delayNumber doubleValue];
-                        if (retryDelay > 0) {
-                            [NSThread sleepForTimeInterval:retryDelay];
-                        }
-
-                        MCPAXQueryContext *refreshedContext = [self->_contextResolver frontmostContext];
-                        if (refreshedContext) {
-                            [self refreshQueryContext:context fromContext:refreshedContext];
-                        }
-
-                        NSString *retryError = nil;
-                        NSDictionary *retryElement = [self directAXElementAtPoint:point
-                                                                              pid:context.pid
-                                                                        contextId:context.contextId
-                                                                        displayId:context.displayId
-                                                                            error:&retryError];
-                        if (retryElement) {
-                            NSMutableDictionary *mutableElement = [retryElement mutableCopy];
-                            mutableElement[@"axRuntimeBootstrap"] = bootstrapResult;
-                            mutableElement[@"axRuntimeBootstrapRetryAttempt"] = @(attemptIndex);
-                            mutableElement[@"axRuntimeBootstrapRetryDelay"] = @(retryDelay);
-                            if (error) *error = nil;
-                            return mutableElement;
-                        }
-
-                        if (retryError.length > 0) {
-                            [retryErrors addObject:[NSString stringWithFormat:@"attempt%lu_after_%.2fs=%@",
-                                                    (unsigned long)attemptIndex,
-                                                    retryDelay,
-                                                    retryError]];
-                        }
-                    }
-
-                    directError = [NSString stringWithFormat:@"%@; bootstrap=%@; retries=%@",
-                                   directError ?: @"direct_ax_failed",
-                                   bootstrapResult[@"why"] ?: @"activation attempted",
-                                   retryErrors.count > 0 ? [retryErrors componentsJoinedByString:@" | "] : @"no retry diagnostics"];
-                } else if ([bootstrapResult[@"error"] isKindOfClass:[NSString class]]) {
-                    directError = [NSString stringWithFormat:@"%@; bootstrap=%@",
-                                   directError ?: @"direct_ax_failed",
-                                   bootstrapResult[@"error"]];
-                }
-            }
-
-            if (error) *error = directError;
-            return nil;
+            // 只做一次直接的 AX hit-test。运行时引导与重试由
+            // getElementAtPoint:timeout:completion: 异步调度，避免在 _axQueue 上 sleep。
+            return [self directAXElementAtPoint:point
+                                            pid:context.pid
+                                      contextId:context.contextId
+                                      displayId:context.displayId
+                                          error:error];
         }];
     }
     return self;
@@ -1017,124 +1079,347 @@ static NSDictionary *MCPAXActivateCurrentProcessAXUIClientBootstrap(BOOL sendCur
                                 visibleOnly:(BOOL)visibleOnly
                               clickableOnly:(BOOL)clickableOnly
                                  completion:(void (^)(NSDictionary *, NSString *))completion {
-    if (maxElements <= 0) maxElements = 2000;
+    [self getCompactUIElementsWithMaxElements:maxElements
+                                  visibleOnly:visibleOnly
+                                clickableOnly:clickableOnly
+                                      timeout:kMCPDefaultAXQueryTimeout
+                                   completion:completion];
+}
 
+- (MCPAXQueryHandle *)getCompactUIElementsWithMaxElements:(NSInteger)maxElements
+                                              visibleOnly:(BOOL)visibleOnly
+                                            clickableOnly:(BOOL)clickableOnly
+                                                  timeout:(NSTimeInterval)timeout
+                                               completion:(void (^)(NSDictionary *, NSString *))completion {
+    if (maxElements <= 0) maxElements = 2000;
+    if (timeout <= 0) timeout = kMCPDefaultAXQueryTimeout;
+
+    MCPAXQueryHandle *handle = [[MCPAXQueryHandle alloc] init];
+    [handle mcp_setCompletion:completion];
+    handle.maxElements = maxElements;
+    handle.visibleOnly = visibleOnly;
+    handle.clickableOnly = clickableOnly;
+    handle.deadline = [NSDate timeIntervalSinceReferenceDate] + timeout;
+
+    __weak typeof(self) weakSelf = self;
     dispatch_async(_axQueue, ^{
-        @try {
-            [self mcp_noteAXActivityAndScheduleIdleRestore]; // 打卡：刷新活动代数并排空闲恢复
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) {
+            [handle mcp_finishWithPayload:nil error:@"AccessibilityManager unavailable"];
+            return;
+        }
+        NSDictionary *cached = [self mcp_cachedCompactSnapshotForHandle:handle];
+        if (cached) {
+            [handle mcp_finishWithPayload:cached error:nil];
+            return;
+        }
+        [self mcp_runCompactAttemptForHandle:handle];
+    });
+    [self mcp_armDeadlineForHandle:handle timeout:timeout label:@"compact_ui_elements"];
+    return handle;
+}
+
+- (void)mcp_armDeadlineForHandle:(MCPAXQueryHandle *)handle
+                         timeout:(NSTimeInterval)timeout
+                           label:(NSString *)label {
+    // 定时器排在串行队列上：只在当前这次 AX 调用结束后才可能触发，不会打断正在进行的查询。
+    // 真正的墙钟上限由调用方的等待逻辑 + cancel 保证。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)),
+                   _axQueue, ^{
+        if ([handle mcp_isFinished]) return;
+        [handle mcp_finishWithPayload:nil
+                                 error:[NSString stringWithFormat:@"%@ timed out after %.1fs",
+                                        label, timeout]];
+    });
+}
+
+- (BOOL)mcp_handlePastDeadline:(MCPAXQueryHandle *)handle {
+    return [NSDate timeIntervalSinceReferenceDate] >= handle.deadline;
+}
+
+#pragma mark - Compact UI (async retries)
+
+- (void)mcp_runCompactAttemptForHandle:(MCPAXQueryHandle *)handle {
+    if ([handle mcp_isFinished]) return;
+    @try {
+        [self mcp_noteAXActivityAndScheduleIdleRestore]; // 打卡：刷新活动代数并排空闲恢复
+
+        if (handle.attemptIndex == 0) {
             MCPAXQueryContext *context = [self->_contextResolver frontmostContext];
             if (!context || context.pid <= 0) {
-                if (completion) completion(nil, @"No frontmost application context available");
+                [handle mcp_finishWithPayload:nil error:@"No frontmost application context available"];
                 return;
             }
+            handle.context = context;
 
             NSString *compactError = nil;
             NSDictionary *payload = [self compactPayloadForContext:context
-                                                       maxElements:maxElements
-                                                       visibleOnly:visibleOnly
-                                                     clickableOnly:clickableOnly
+                                                       maxElements:handle.maxElements
+                                                       visibleOnly:handle.visibleOnly
+                                                     clickableOnly:handle.clickableOnly
                                                              error:&compactError];
             if (payload) {
-                if (completion) completion(payload, nil);
+                [self mcp_storeCompactSnapshot:payload forHandle:handle];
+                [handle mcp_finishWithPayload:payload error:nil];
                 return;
             }
+            handle.baseError = compactError;
 
-            NSDictionary *bootstrapResult = nil;
-            BOOL attemptedBootstrap = NO;
             if (MCPEnableAXUIClientBootstrap &&
                 [self shouldAttemptAXUIClientBootstrapForContext:context]) {
-                attemptedBootstrap = YES;
-                bootstrapResult = [self activateVoiceOverRuntimeForContext:context
-                                                                     reason:@"compact_ui_elements_retry"];
+                handle.attemptedBootstrap = YES;
+                handle.bootstrapResult = [self activateVoiceOverRuntimeForContext:context
+                                                                           reason:@"compact_ui_elements_retry"];
             }
-
-            NSArray<NSNumber *> *retryDelays = attemptedBootstrap ?
+            handle.retryDelays = handle.attemptedBootstrap ?
                 @[@0.15, @0.45, @0.9, @1.5] :
                 @[@0.15, @0.45];
-            NSMutableArray<NSString *> *retryErrors = [NSMutableArray array];
-            NSUInteger attemptIndex = 0;
-            for (NSNumber *delayNumber in retryDelays) {
-                attemptIndex++;
-                NSTimeInterval retryDelay = delayNumber.doubleValue;
-                if (retryDelay > 0) {
-                    [NSThread sleepForTimeInterval:retryDelay];
-                }
+            [self mcp_scheduleNextCompactRetryForHandle:handle];
+            return;
+        }
 
-                MCPAXQueryContext *refreshedContext = [self->_contextResolver frontmostContext];
-                if (refreshedContext) {
-                    [self refreshQueryContext:context fromContext:refreshedContext];
-                }
+        if ([handle mcp_isFinished]) return;
+        if ([self mcp_handlePastDeadline:handle]) {
+            [handle mcp_finishWithPayload:nil
+                                     error:[NSString stringWithFormat:@"%@; timed out after retry scheduling",
+                                            handle.baseError ?: @"compact_ax_failed"]];
+            return;
+        }
 
-                NSString *retryError = nil;
-                NSDictionary *retryPayload = [self compactPayloadForContext:context
-                                                                 maxElements:maxElements
-                                                                 visibleOnly:visibleOnly
-                                                               clickableOnly:clickableOnly
-                                                                       error:&retryError];
-                if (retryPayload) {
-                    NSMutableDictionary *mutablePayload = [retryPayload mutableCopy];
-                    if ([bootstrapResult isKindOfClass:[NSDictionary class]]) {
-                        mutablePayload[@"axRuntimeBootstrap"] = bootstrapResult;
-                    }
-                    mutablePayload[@"compactAXRetryAttempt"] = @(attemptIndex);
-                    mutablePayload[@"compactAXRetryDelay"] = @(retryDelay);
-                    if (completion) completion(mutablePayload, nil);
-                    return;
-                }
+        NSUInteger attemptIndex = handle.attemptIndex; // 1-based retry ordinal
+        NSTimeInterval retryDelay = handle.retryDelays[attemptIndex - 1].doubleValue;
+        MCPAXQueryContext *refreshedContext = [self->_contextResolver frontmostContext];
+        if (refreshedContext) {
+            [self refreshQueryContext:handle.context fromContext:refreshedContext];
+        }
 
-                if (retryError.length > 0) {
-                    [retryErrors addObject:[NSString stringWithFormat:@"attempt%lu_after_%.2fs=%@",
+        NSString *retryError = nil;
+        NSDictionary *retryPayload = [self compactPayloadForContext:handle.context
+                                                         maxElements:handle.maxElements
+                                                         visibleOnly:handle.visibleOnly
+                                                       clickableOnly:handle.clickableOnly
+                                                               error:&retryError];
+        if (retryPayload) {
+            [self mcp_storeCompactSnapshot:retryPayload forHandle:handle];
+            NSMutableDictionary *mutablePayload = [retryPayload mutableCopy];
+            if ([handle.bootstrapResult isKindOfClass:[NSDictionary class]]) {
+                mutablePayload[@"axRuntimeBootstrap"] = handle.bootstrapResult;
+            }
+            mutablePayload[@"compactAXRetryAttempt"] = @(attemptIndex);
+            mutablePayload[@"compactAXRetryDelay"] = @(retryDelay);
+            [handle mcp_finishWithPayload:mutablePayload error:nil];
+            return;
+        }
+
+        if (retryError.length > 0) {
+            [handle.retryErrors addObject:[NSString stringWithFormat:@"attempt%lu_after_%.2fs=%@",
                                             (unsigned long)attemptIndex,
                                             retryDelay,
                                             retryError]];
-                }
-            }
-
-            if ([bootstrapResult isKindOfClass:[NSDictionary class]]) {
-                NSString *bootstrapSummary = [bootstrapResult[@"ok"] boolValue] ?
-                    (bootstrapResult[@"why"] ?: @"activation attempted") :
-                    (bootstrapResult[@"error"] ?: @"activation did not report ready");
-                compactError = [NSString stringWithFormat:@"%@; bootstrap=%@; retries=%@",
-                                compactError ?: @"compact_ax_failed",
-                                bootstrapSummary,
-                                retryErrors.count > 0 ? [retryErrors componentsJoinedByString:@" | "] : @"no retry diagnostics"];
-            } else if (retryErrors.count > 0) {
-                compactError = [NSString stringWithFormat:@"%@; retries=%@",
-                                compactError ?: @"compact_ax_failed",
-                                [retryErrors componentsJoinedByString:@" | "]];
-            }
-
-            if (completion) completion(nil, compactError ?: @"No compact UI elements available");
-        } @catch (NSException *exception) {
-            NSString *exceptionError = [NSString stringWithFormat:@"get_compact_ui_elements exception: %@: %@",
-                                        exception.name,
-                                        exception.reason ?: @"<no reason>"];
-            if (completion) completion(nil, exceptionError);
         }
+        [self mcp_scheduleNextCompactRetryForHandle:handle];
+    } @catch (NSException *exception) {
+        NSString *exceptionError = [NSString stringWithFormat:@"get_compact_ui_elements exception: %@: %@",
+                                    exception.name,
+                                    exception.reason ?: @"<no reason>"];
+        [handle mcp_finishWithPayload:nil error:exceptionError];
+    }
+}
+
+- (void)mcp_scheduleNextCompactRetryForHandle:(MCPAXQueryHandle *)handle {
+    if ([handle mcp_isFinished]) return;
+    if (handle.attemptIndex >= handle.retryDelays.count) {
+        [handle mcp_finishWithPayload:nil error:[self mcp_compactFinalErrorForHandle:handle]];
+        return;
+    }
+    NSUInteger nextAttempt = handle.attemptIndex + 1;
+    NSTimeInterval delay = handle.retryDelays[nextAttempt - 1].doubleValue;
+    handle.attemptIndex = nextAttempt;
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                   _axQueue, ^{
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) {
+            [handle mcp_finishWithPayload:nil error:@"AccessibilityManager unavailable"];
+            return;
+        }
+        [self mcp_runCompactAttemptForHandle:handle];
     });
+}
+
+- (NSString *)mcp_compactFinalErrorForHandle:(MCPAXQueryHandle *)handle {
+    NSString *compactError = handle.baseError;
+    if ([handle.bootstrapResult isKindOfClass:[NSDictionary class]]) {
+        NSString *bootstrapSummary = [handle.bootstrapResult[@"ok"] boolValue] ?
+            (handle.bootstrapResult[@"why"] ?: @"activation attempted") :
+            (handle.bootstrapResult[@"error"] ?: @"activation did not report ready");
+        compactError = [NSString stringWithFormat:@"%@; bootstrap=%@; retries=%@",
+                        compactError ?: @"compact_ax_failed",
+                        bootstrapSummary,
+                        handle.retryErrors.count > 0 ? [handle.retryErrors componentsJoinedByString:@" | "] : @"no retry diagnostics"];
+    } else if (handle.retryErrors.count > 0) {
+        compactError = [NSString stringWithFormat:@"%@; retries=%@",
+                        compactError ?: @"compact_ax_failed",
+                        [handle.retryErrors componentsJoinedByString:@" | "]];
+    }
+    return compactError ?: @"No compact UI elements available";
 }
 
 #pragma mark - Get Element At Point
 
 - (void)getElementAtPoint:(CGPoint)point
                completion:(void (^)(NSDictionary *, NSString *))completion {
+    [self getElementAtPoint:point timeout:kMCPDefaultAXQueryTimeout completion:completion];
+}
+
+- (MCPAXQueryHandle *)getElementAtPoint:(CGPoint)point
+                                timeout:(NSTimeInterval)timeout
+                             completion:(void (^)(NSDictionary *, NSString *))completion {
+    if (timeout <= 0) timeout = kMCPDefaultAXQueryTimeout;
+    MCPAXQueryHandle *handle = [[MCPAXQueryHandle alloc] init];
+    [handle mcp_setCompletion:completion];
+    handle.point = point;
+    handle.deadline = [NSDate timeIntervalSinceReferenceDate] + timeout;
+
+    __weak typeof(self) weakSelf = self;
     dispatch_async(_axQueue, ^{
-        @try {
-            [self mcp_noteAXActivityAndScheduleIdleRestore]; // 打卡：刷新活动代数并排空闲恢复
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) {
+            [handle mcp_finishWithPayload:nil error:@"AccessibilityManager unavailable"];
+            return;
+        }
+        [self mcp_runPointAttemptForHandle:handle];
+    });
+    [self mcp_armDeadlineForHandle:handle timeout:timeout label:@"get_element_at_point"];
+    return handle;
+}
+
+- (void)mcp_runPointAttemptForHandle:(MCPAXQueryHandle *)handle {
+    if ([handle mcp_isFinished]) return;
+    @try {
+        [self mcp_noteAXActivityAndScheduleIdleRestore];
+
+        if (handle.attemptIndex == 0) {
             NSString *facadeError = nil;
-            NSDictionary *element = [_uiElementsFacade elementAtPoint:point error:&facadeError];
+            NSDictionary *element = [self->_uiElementsFacade elementAtPoint:handle.point error:&facadeError];
             if (element) {
-                if (completion) completion(element, nil);
+                [handle mcp_finishWithPayload:element error:nil];
                 return;
             }
-            if (completion) completion(nil, facadeError ?: @"No element found");
-        } @catch (NSException *exception) {
-            NSString *exceptionError = [NSString stringWithFormat:@"get_element_at_point exception: %@: %@",
-                                        exception.name,
-                                        exception.reason ?: @"<no reason>"];
-            if (completion) completion(nil, exceptionError);
+            handle.baseError = facadeError ?: @"No element found";
+
+            MCPAXQueryContext *context = [self->_contextResolver frontmostContext];
+            handle.context = context;
+            if (context && context.pid > 0 &&
+                MCPEnableAXUIClientBootstrap &&
+                [self shouldAttemptAXUIClientBootstrapForContext:context]) {
+                handle.attemptedBootstrap = YES;
+                handle.bootstrapResult = [self activateVoiceOverRuntimeForContext:context
+                                                                           reason:@"hit_test_retry"];
+                if ([handle.bootstrapResult[@"ok"] boolValue]) {
+                    handle.retryDelays = @[@0.15, @0.45, @0.9, @1.5];
+                    [self mcp_scheduleNextPointRetryForHandle:handle];
+                    return;
+                }
+                NSString *bootstrapError = [handle.bootstrapResult[@"error"] isKindOfClass:[NSString class]] ?
+                    handle.bootstrapResult[@"error"] :
+                    nil;
+                if (bootstrapError.length > 0) {
+                    [handle mcp_finishWithPayload:nil
+                                             error:[NSString stringWithFormat:@"%@; bootstrap=%@",
+                                                    handle.baseError, bootstrapError]];
+                    return;
+                }
+            }
+            [handle mcp_finishWithPayload:nil error:handle.baseError];
+            return;
         }
+
+        if ([handle mcp_isFinished]) return;
+        if ([self mcp_handlePastDeadline:handle]) {
+            [handle mcp_finishWithPayload:nil
+                                     error:[NSString stringWithFormat:@"%@; timed out after retry scheduling",
+                                            handle.baseError ?: @"direct_ax_failed"]];
+            return;
+        }
+
+        NSUInteger attemptIndex = handle.attemptIndex;
+        NSTimeInterval retryDelay = handle.retryDelays[attemptIndex - 1].doubleValue;
+        MCPAXQueryContext *refreshedContext = [self->_contextResolver frontmostContext];
+        if (refreshedContext) {
+            [self refreshQueryContext:handle.context fromContext:refreshedContext];
+        }
+
+        NSString *retryError = nil;
+        NSDictionary *retryElement = [self directAXElementAtPoint:handle.point
+                                                              pid:handle.context.pid
+                                                        contextId:handle.context.contextId
+                                                        displayId:handle.context.displayId
+                                                            error:&retryError];
+        if (retryElement) {
+            NSMutableDictionary *mutableElement = [retryElement mutableCopy];
+            mutableElement[@"axRuntimeBootstrap"] = handle.bootstrapResult;
+            mutableElement[@"axRuntimeBootstrapRetryAttempt"] = @(attemptIndex);
+            mutableElement[@"axRuntimeBootstrapRetryDelay"] = @(retryDelay);
+            NSDictionary *decorated = [self->_uiElementsFacade normalizedDirectElement:mutableElement
+                                                                            forContext:handle.context
+                                                                                 point:handle.point
+                                                                        providerErrors:@[]];
+            if (decorated) {
+                [handle mcp_finishWithPayload:decorated error:nil];
+            } else {
+                [handle mcp_finishWithPayload:nil error:@"direct_ax=Provider returned an invalid UI element"];
+            }
+            return;
+        }
+
+        if (retryError.length > 0) {
+            [handle.retryErrors addObject:[NSString stringWithFormat:@"attempt%lu_after_%.2fs=%@",
+                                            (unsigned long)attemptIndex,
+                                            retryDelay,
+                                            retryError]];
+        }
+        [self mcp_scheduleNextPointRetryForHandle:handle];
+    } @catch (NSException *exception) {
+        NSString *exceptionError = [NSString stringWithFormat:@"get_element_at_point exception: %@: %@",
+                                    exception.name,
+                                    exception.reason ?: @"<no reason>"];
+        [handle mcp_finishWithPayload:nil error:exceptionError];
+    }
+}
+
+- (void)mcp_scheduleNextPointRetryForHandle:(MCPAXQueryHandle *)handle {
+    if ([handle mcp_isFinished]) return;
+    if (handle.attemptIndex >= handle.retryDelays.count) {
+        [handle mcp_finishWithPayload:nil error:[self mcp_pointFinalErrorForHandle:handle]];
+        return;
+    }
+    NSUInteger nextAttempt = handle.attemptIndex + 1;
+    NSTimeInterval delay = handle.retryDelays[nextAttempt - 1].doubleValue;
+    handle.attemptIndex = nextAttempt;
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                   _axQueue, ^{
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) {
+            [handle mcp_finishWithPayload:nil error:@"AccessibilityManager unavailable"];
+            return;
+        }
+        [self mcp_runPointAttemptForHandle:handle];
     });
+}
+
+- (NSString *)mcp_pointFinalErrorForHandle:(MCPAXQueryHandle *)handle {
+    NSString *retrySummary = handle.retryErrors.count > 0 ?
+        [handle.retryErrors componentsJoinedByString:@" | "] :
+        @"no retry diagnostics";
+    NSString *why = handle.bootstrapResult[@"why"] ?: @"activation attempted";
+    return [NSString stringWithFormat:@"%@; bootstrap=%@; retries=%@",
+            handle.baseError ?: @"direct_ax_failed",
+            why,
+            retrySummary];
 }
 
 #pragma mark - Frontmost App

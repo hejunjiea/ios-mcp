@@ -4,6 +4,28 @@ set -euo pipefail
 ROOT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 cd "$ROOT_DIR"
 
+# 版本号以 control 为唯一来源，构建前同步到 MCPServer.m 与偏好设置 Info.plist。
+if command -v python3 >/dev/null 2>&1; then
+  python3 "$ROOT_DIR/scripts/sync_version.py"
+else
+  print -u2 "找不到 python3，跳过版本号同步（使用仓库中现有版本号）。"
+fi
+
+# 优先使用现代 GNU Make：Theos 只有在 MAKE_VERSION > 4.0 时才会启用并行构建，
+# 系统自带的 GNU Make 3.81（Xcode）会退化为单核串行。可用 MAKE_BIN 覆盖。
+if [[ -n "${MAKE_BIN:-}" ]]; then
+  :
+elif command -v gmake >/dev/null 2>&1; then
+  MAKE_BIN="$(command -v gmake)"
+else
+  MAKE_BIN="$(command -v make)"
+fi
+if [[ -z "$MAKE_BIN" || ! -x "$MAKE_BIN" ]]; then
+  print -u2 "找不到 make 或 gmake。"
+  exit 1
+fi
+print "==> 使用 make: ${MAKE_BIN} ($("$MAKE_BIN" --version 2>/dev/null | head -1))"
+
 # 自动定位 theos：
 # - 若外部环境变量 THEOS 有效（其 makefiles 目录存在），尊重它；
 # - 若未设置或指向不存在的目录（例如误设成 ~/theos），按常见安装位置探测，
@@ -96,11 +118,13 @@ choose_package_type() {
 
 choose_action() {
   INSTALL_AFTER_BUILD=0
+  INCREMENTAL_BUILD=0
   while true; do
     print ""
     print "请选择构建完成后的操作:"
     print "  1) 仅生成 deb（默认）"
     print "  2) 生成 deb 并安装到设备（SSH）"
+    print "  3) 仅增量生成 deb（跳过 clean，适合日常调试）"
     if ! read 'choice?输入编号 [1]: '; then
       print ""
       return
@@ -108,6 +132,7 @@ choose_action() {
     case "${choice:-1}" in
       1) return ;;
       2) INSTALL_AFTER_BUILD=1; return ;;
+      3) INCREMENTAL_BUILD=1; return ;;
       *) print "无效输入，请重新选择。" ;;
     esac
   done
@@ -163,17 +188,21 @@ build_subprojects() {
   if [[ -n "$BUILD_SCHEME" ]]; then
     scheme_env=(THEOS_PACKAGE_SCHEME="$BUILD_SCHEME")
   fi
-  (cd AppSync && make "${scheme_env[@]}" clean && make "${scheme_env[@]}")
-  (cd AppSync/appinst && make "${scheme_env[@]}" clean && make "${scheme_env[@]}")
-  (cd mcp-roothelper && make "${scheme_env[@]}" clean && make "${scheme_env[@]}")
-  (cd mcp-ldid && make "${scheme_env[@]}" clean && make "${scheme_env[@]}")
-  (cd mcp-root && make "${scheme_env[@]}" clean && make "${scheme_env[@]}")
-  (cd mcp-logreader && make "${scheme_env[@]}" clean && make "${scheme_env[@]}")
+  local clean_steps=()
+  if (( ! INCREMENTAL_BUILD )); then
+    clean_steps=(clean)
+  fi
+  (cd AppSync && "$MAKE_BIN" "${scheme_env[@]}" "${clean_steps[@]}" && "$MAKE_BIN" "${scheme_env[@]}")
+  (cd AppSync/appinst && "$MAKE_BIN" "${scheme_env[@]}" "${clean_steps[@]}" && "$MAKE_BIN" "${scheme_env[@]}")
+  (cd mcp-roothelper && "$MAKE_BIN" "${scheme_env[@]}" "${clean_steps[@]}" && "$MAKE_BIN" "${scheme_env[@]}")
+  (cd mcp-ldid && "$MAKE_BIN" "${scheme_env[@]}" "${clean_steps[@]}" && "$MAKE_BIN" "${scheme_env[@]}")
+  (cd mcp-root && "$MAKE_BIN" "${scheme_env[@]}" "${clean_steps[@]}" && "$MAKE_BIN" "${scheme_env[@]}")
+  (cd mcp-logreader && "$MAKE_BIN" "${scheme_env[@]}" "${clean_steps[@]}" && "$MAKE_BIN" "${scheme_env[@]}")
   if [[ ! -f third_party/paddleocr/runtime/ios/lib/libonnxruntime.a ]]; then
     print -u2 "PaddleOCR runtime missing: see docs/PADDLEOCR.md and run scripts/build_paddle_runtime.sh ios"
     exit 1
   fi
-  (cd mcp-ocr-worker && make "${scheme_env[@]}" clean && make "${scheme_env[@]}")
+  (cd mcp-ocr-worker && "$MAKE_BIN" "${scheme_env[@]}" "${clean_steps[@]}" && "$MAKE_BIN" "${scheme_env[@]}")
 }
 
 build_selected_package() {
@@ -182,16 +211,20 @@ build_selected_package() {
   touch "$stamp_file"
 
   print ""
-  print "==> 开始构建: ${BUILD_SCHEME_LABEL} / ${BUILD_TYPE_LABEL}"
-  make clean >/dev/null
+  if (( INCREMENTAL_BUILD )); then
+    print "==> 开始构建: ${BUILD_SCHEME_LABEL} / ${BUILD_TYPE_LABEL}（增量）"
+  else
+    print "==> 开始构建: ${BUILD_SCHEME_LABEL} / ${BUILD_TYPE_LABEL}"
+    "$MAKE_BIN" clean >/dev/null
+  fi
   build_subprojects
   if [[ "$BUILD_TYPE_LABEL" == "debug" ]]; then
     mkdir -p .theos/obj/debug/arm64 .theos/obj/debug/arm64e
   fi
   if [[ -n "$BUILD_SCHEME" ]]; then
-    make "${BUILD_ARGS[@]}" THEOS_PACKAGE_SCHEME="$BUILD_SCHEME" package
+    "$MAKE_BIN" "${BUILD_ARGS[@]}" THEOS_PACKAGE_SCHEME="$BUILD_SCHEME" package
   else
-    env -u THEOS_PACKAGE_SCHEME make "${BUILD_ARGS[@]}" package
+    env -u THEOS_PACKAGE_SCHEME "$MAKE_BIN" "${BUILD_ARGS[@]}" package
   fi
 
   deb="$(latest_package_after "$stamp_file")"

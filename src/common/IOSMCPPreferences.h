@@ -10,6 +10,8 @@
 #define IOS_MCP_ENABLED_PREFERENCE_KEY @"enabled"
 #define IOS_MCP_PORT_PREFERENCE_KEY @"port"
 #define IOS_MCP_DEBUG_LOGGING_PREFERENCE_KEY @"debugLoggingEnabled"
+#define IOS_MCP_AUTH_TOKEN_PREFERENCE_KEY @"authToken"
+#define IOS_MCP_LOCAL_ONLY_PREFERENCE_KEY @"localOnly"
 #define IOS_MCP_DARWIN_NOTIFICATION_START CFSTR("com.witchan.ios-mcp.control/start")
 #define IOS_MCP_DARWIN_NOTIFICATION_STOP CFSTR("com.witchan.ios-mcp.control/stop")
 
@@ -58,6 +60,40 @@ static inline uint16_t IOSMCPConfiguredPort(void) {
         CFRelease(value);
     }
     return port;
+}
+
+static inline NSString *IOSMCPConfiguredAuthToken(void) {
+    CFPreferencesAppSynchronize((__bridge CFStringRef)IOS_MCP_PREFERENCES_DOMAIN);
+    CFPropertyListRef value = CFPreferencesCopyAppValue((__bridge CFStringRef)IOS_MCP_AUTH_TOKEN_PREFERENCE_KEY,
+                                                        (__bridge CFStringRef)IOS_MCP_PREFERENCES_DOMAIN);
+    NSString *token = nil;
+    if (value) {
+        if (CFGetTypeID(value) == CFStringGetTypeID()) {
+            token = [(__bridge NSString *)value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        }
+        CFRelease(value);
+    }
+    return token.length > 0 ? token : nil;
+}
+
+static inline BOOL IOSMCPConfiguredLocalOnly(void) {
+    CFPreferencesAppSynchronize((__bridge CFStringRef)IOS_MCP_PREFERENCES_DOMAIN);
+    CFPropertyListRef value = CFPreferencesCopyAppValue((__bridge CFStringRef)IOS_MCP_LOCAL_ONLY_PREFERENCE_KEY,
+                                                        (__bridge CFStringRef)IOS_MCP_PREFERENCES_DOMAIN);
+    if (!value) return NO;
+
+    BOOL enabled = NO;
+    CFTypeID typeID = CFGetTypeID(value);
+    if (typeID == CFBooleanGetTypeID()) {
+        enabled = CFBooleanGetValue((CFBooleanRef)value);
+    } else if (typeID == CFNumberGetTypeID()) {
+        int numericValue = 0;
+        if (CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &numericValue)) {
+            enabled = numericValue != 0;
+        }
+    }
+    CFRelease(value);
+    return enabled;
 }
 
 static inline NSString *IOSMCPCurrentLANIPAddress(void) {

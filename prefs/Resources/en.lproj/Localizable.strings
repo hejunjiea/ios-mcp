@@ -65,3 +65,8 @@
 "公众号" = "WeChat Official Account";
 "查看我的信息、联系方式和公众号二维码，或者直接扫码关注。" = "View the author's information, contact details, and WeChat QR code, or scan the code to follow.";
 "关于作者" = "About the Author";
+"访问安全" = "Access Security";
+"访问令牌留空时不需要鉴权。开启“仅本机访问”后只监听 127.0.0.1，修改后需重启服务生效。" = "Authentication is disabled when the access token is empty. \"Local only\" binds the server to 127.0.0.1. Restart the service after changing these settings.";
+"仅本机访问（127.0.0.1）" = "Local access only (127.0.0.1)";
+"访问令牌（Bearer Token）" = "Access token (Bearer Token)";
+"留空表示关闭鉴权" = "Leave empty to disable authentication";

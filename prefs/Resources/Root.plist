@@ -96,6 +96,44 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>id</key>
+			<string>securityGroup</string>
+			<key>label</key>
+			<string>访问安全</string>
+			<key>footerText</key>
+			<string>访问令牌留空时不需要鉴权。开启“仅本机访问”后只监听 127.0.0.1，修改后需重启服务生效。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>com.witchan.ios-mcp.preferences</string>
+			<key>key</key>
+			<string>localOnly</string>
+			<key>label</key>
+			<string>仅本机访问（127.0.0.1）</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>default</key>
+			<string></string>
+			<key>defaults</key>
+			<string>com.witchan.ios-mcp.preferences</string>
+			<key>id</key>
+			<string>authTokenField</string>
+			<key>key</key>
+			<string>authToken</string>
+			<key>label</key>
+			<string>访问令牌（Bearer Token）</string>
+			<key>placeholder</key>
+			<string>留空表示关闭鉴权</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>id</key>
 			<string>codexPromptGroup</string>
 			<key>label</key>
 			<string>MCP 提示词片段</string>

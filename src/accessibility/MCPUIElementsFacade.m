@@ -123,6 +123,22 @@
     return decorated;
 }
 
+- (NSDictionary *)normalizedDirectElement:(NSDictionary *)rawElement
+                               forContext:(MCPAXQueryContext *)context
+                                    point:(CGPoint)point
+                           providerErrors:(NSArray<NSString *> *)providerErrors {
+    if (![rawElement isKindOfClass:NSDictionary.class] || !context) return nil;
+    NSDictionary *normalizedElement = [self.serializer normalizedElementFromRawElement:rawElement
+                                                                               context:context
+                                                                                 point:point];
+    if (![normalizedElement isKindOfClass:NSDictionary.class]) return nil;
+    return [self decorateResult:normalizedElement
+                   providerUsed:@"direct_ax"
+             attemptedProviders:@[@"direct_ax"]
+                 providerErrors:providerErrors ?: @[]
+                      queryKind:@"hit_test"];
+}
+
 - (NSString *)accessibilityStateErrorSuffixForContext:(MCPAXQueryContext *)context {
     NSDictionary *state = [context.metadata[@"accessibilityState"] isKindOfClass:[NSDictionary class]] ?
         context.metadata[@"accessibilityState"] :

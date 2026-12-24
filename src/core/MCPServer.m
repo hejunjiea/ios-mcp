@@ -11,6 +11,7 @@
 #import "OCRManager.h"
 #import "MCPOCRRequestContext.h"
 #import "MCPLogger.h"
+#import "IOSMCPPreferences.h"
 #import <UIKit/UIKit.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
@@ -46,6 +47,14 @@
 #define MCP_ACCEPT_RESOURCE_BACKOFF_MS 250
 #define MCP_LARGE_WRITE_THRESHOLD (64 * 1024)
 #define MCP_MAX_CONCURRENT_LARGE_RESPONSES 16
+// Above this size the text mirror of a structuredContent result is replaced by a
+// short pointer so large UI trees are not serialized/sent twice.
+#define MCP_STRUCTURED_TEXT_DUPLICATE_LIMIT (16 * 1024)
+// Protocol versions that define structuredContent in tools/call results.
+#define MCP_PROTOCOL_VERSION_STRUCTURED @"2025-06-18"
+static NSString * const MCPThreadProtocolVersionKey = @"com.witchan.ios-mcp.request-protocol-version";
+static NSString * const MCPThreadKeepAliveKey = @"com.witchan.ios-mcp.connection-keep-alive";
+#define MCP_KEEP_ALIVE_IDLE_MS 3000
 #define MCP_START_RETRY_INITIAL_MS 250
 #define MCP_START_RETRY_MAX_MS 5000
 #define MCP_START_RETRY_MAX_ATTEMPTS 8
@@ -56,6 +65,88 @@
         [MCPLogger logMessage:message]; \
     } \
 } while (0)
+
+/// 等待一次异步无障碍查询，带墙钟上限。超时后取消仍在进行的查询，
+/// 迟到的回调不会写入调用方栈上的共享状态（避免数据竞争）。
+static NSDictionary *MCPWaitForAXQuery(NSTimeInterval timeout,
+                                       MCPAXQueryHandle * (^starter)(void (^completion)(NSDictionary *payload, NSString *error)),
+                                       NSString * __autoreleasing * outError) {
+    __block NSDictionary *result = nil;
+    __block NSString *failure = nil;
+    __block BOOL abandoned = NO;
+    NSLock *lock = [[NSLock alloc] init];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+    MCPAXQueryHandle *handle = starter(^(NSDictionary *payload, NSString *error) {
+        [lock lock];
+        if (!abandoned) {
+            result = payload;
+            failure = error;
+        }
+        [lock unlock];
+        dispatch_semaphore_signal(sem);
+    });
+
+    long waitResult = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
+    if (waitResult != 0) {
+        [lock lock];
+        abandoned = YES;
+        [lock unlock];
+        NSString *timeoutMessage = [NSString stringWithFormat:@"accessibility query timed out after %.1fs", timeout];
+        [handle cancelWithReason:timeoutMessage];
+        if (outError) *outError = timeoutMessage;
+        return nil;
+    }
+
+    [lock lock];
+    NSDictionary *finalResult = result;
+    NSString *finalError = failure;
+    [lock unlock];
+    if (outError) *outError = finalError;
+    return finalResult;
+}
+
+/// Shared construction of the diagnostic payload returned when an accessibility
+/// query fails. Callers add query-specific fields, then sanitize it.
+static NSMutableDictionary *MCPBuildAccessibilityFailurePayload(NSString *queryKind, NSString *error) {
+    NSDictionary *frontmostInfo = [[AccessibilityManager sharedInstance] frontmostApplicationInfo];
+    NSDictionary *metadata = [frontmostInfo[@"metadata"] isKindOfClass:[NSDictionary class]] ? frontmostInfo[@"metadata"] : nil;
+    NSDictionary *accessibilityState = [metadata[@"accessibilityState"] isKindOfClass:[NSDictionary class]] ? metadata[@"accessibilityState"] : nil;
+    NSMutableDictionary *failurePayload = [NSMutableDictionary dictionary];
+    failurePayload[@"ok"] = @NO;
+    if (queryKind.length > 0) {
+        failurePayload[@"queryKind"] = queryKind;
+    }
+    failurePayload[@"error"] = error ?: @"timeout";
+    if (frontmostInfo.count > 0) {
+        failurePayload[@"frontmostContext"] = frontmostInfo;
+    }
+    if (accessibilityState.count > 0) {
+        failurePayload[@"accessibilityState"] = accessibilityState;
+        NSString *axRuntimeMode = [accessibilityState[@"axRuntimeMode"] isKindOfClass:[NSString class]] ?
+            accessibilityState[@"axRuntimeMode"] :
+            nil;
+        if (axRuntimeMode.length > 0) {
+            failurePayload[@"axRuntimeMode"] = axRuntimeMode;
+        }
+        NSMutableDictionary *summary = [NSMutableDictionary dictionary];
+        NSString *registrar = [accessibilityState[@"recommendedRegistrarProcess"] isKindOfClass:[NSString class]] ?
+            accessibilityState[@"recommendedRegistrarProcess"] :
+            nil;
+        NSNumber *directRegisterLikelyInsufficient = [accessibilityState[@"currentProcessDirectRegisterLikelyInsufficient"] respondsToSelector:@selector(boolValue)] ?
+            accessibilityState[@"currentProcessDirectRegisterLikelyInsufficient"] :
+            nil;
+        NSString *why = [accessibilityState[@"axRuntimeModeExplanation"] isKindOfClass:[NSString class]] ?
+            accessibilityState[@"axRuntimeModeExplanation"] :
+            ([accessibilityState[@"registrarGuidance"] isKindOfClass:[NSString class]] ? accessibilityState[@"registrarGuidance"] : nil);
+        if (axRuntimeMode.length > 0) summary[@"mode"] = axRuntimeMode;
+        if (registrar.length > 0) summary[@"registrar"] = registrar;
+        if (directRegisterLikelyInsufficient) summary[@"directRegisterLikelyInsufficient"] = @([directRegisterLikelyInsufficient boolValue]);
+        if (why.length > 0) summary[@"why"] = why;
+        if (summary.count > 0) failurePayload[@"axRuntimeSummary"] = summary;
+    }
+    return failurePayload;
+}
 
 static BOOL MCPSetCloseOnExec(int fd) {
     if (fd < 0) {
@@ -113,6 +204,44 @@ static void MCPRejectOverloadedSocket(int fd) {
         "\r\n"
         "{\"error\":\"Server is busy\"}";
     send(fd, response, sizeof(response) - 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+}
+
+static NSString *MCPHTTPReasonPhrase(int status) {
+    switch (status) {
+        case 200: return @"OK";
+        case 202: return @"Accepted";
+        case 400: return @"Bad Request";
+        case 401: return @"Unauthorized";
+        case 403: return @"Forbidden";
+        case 404: return @"Not Found";
+        case 405: return @"Method Not Allowed";
+        case 411: return @"Length Required";
+        case 413: return @"Payload Too Large";
+        case 415: return @"Unsupported Media Type";
+        case 429: return @"Too Many Requests";
+        case 500: return @"Internal Server Error";
+        case 503: return @"Service Unavailable";
+        default:  return @"Error";
+    }
+}
+
+/// Length-aware constant-time comparison for the optional bearer token.
+static BOOL MCPConstantTimeEquals(NSString *left, NSString *right) {
+    if (![left isKindOfClass:[NSString class]] || ![right isKindOfClass:[NSString class]]) {
+        return NO;
+    }
+    NSData *leftData = [left dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *rightData = [right dataUsingEncoding:NSUTF8StringEncoding];
+    if (leftData.length != rightData.length) {
+        return NO;
+    }
+    const uint8_t *leftBytes = leftData.bytes;
+    const uint8_t *rightBytes = rightData.bytes;
+    uint8_t difference = 0;
+    for (NSUInteger index = 0; index < leftData.length; index++) {
+        difference |= (uint8_t)(leftBytes[index] ^ rightBytes[index]);
+    }
+    return difference == 0;
 }
 
 static BOOL MCPNumberFromArgs(NSDictionary *args, NSString *key, double defaultValue, BOOL required, double *outValue, NSString **outError) {
@@ -734,6 +863,12 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
 - (void)acceptClientsLockedFromSocket:(int)socket generation:(uint64_t)generation;
 - (void)backoffAcceptSourceLockedForSocket:(int)socket generation:(uint64_t)generation;
 - (void)shutdownActiveClientsLocked;
+- (NSString *)activeRequestProtocolVersion;
+- (void)setThreadProtocolVersion:(NSString *)version;
+- (BOOL)activeClientSupportsStructuredContent;
+- (BOOL)currentConnectionKeepAlive;
+- (void)setConnectionKeepAlive:(BOOL)keepAlive;
+- (NSString *)connectionHeaderValue;
 - (void)handleClient:(int)clientSocket listenerPort:(uint16_t)listenerPort;
 - (NSString *)uploadFileNameFromRequestPath:(NSString *)path headers:(NSDictionary *)headers;
 - (void)handleUploadFileRequestPath:(NSString *)path
@@ -889,6 +1024,50 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
     }
 }
 
+/// Protocol version applying to the request currently executing on this thread.
+/// Connections are single-request, so the per-thread value keeps concurrent
+/// clients on different protocol versions from affecting each other.
+- (NSString *)activeRequestProtocolVersion {
+    NSString *threadVersion = [[NSThread currentThread].threadDictionary objectForKey:MCPThreadProtocolVersionKey];
+    if ([threadVersion isKindOfClass:[NSString class]] && threadVersion.length > 0) {
+        return threadVersion;
+    }
+    return [self negotiatedProtocolVersion];
+}
+
+- (void)setThreadProtocolVersion:(NSString *)version {
+    if ([version isKindOfClass:[NSString class]] && version.length > 0) {
+        [[NSThread currentThread].threadDictionary setObject:version forKey:MCPThreadProtocolVersionKey];
+    } else {
+        [[NSThread currentThread].threadDictionary removeObjectForKey:MCPThreadProtocolVersionKey];
+    }
+}
+
+- (BOOL)activeClientSupportsStructuredContent {
+    // structuredContent entered the specification with 2025-06-18.
+    return ![[self activeRequestProtocolVersion] isEqualToString:MCP_PROTOCOL_VERSION_LEGACY];
+}
+
+- (BOOL)currentConnectionKeepAlive {
+    NSNumber *value = [[NSThread currentThread].threadDictionary objectForKey:MCPThreadKeepAliveKey];
+    return [value isKindOfClass:[NSNumber class]] && value.boolValue;
+}
+
+- (void)setConnectionKeepAlive:(BOOL)keepAlive {
+    if (keepAlive) {
+        [[NSThread currentThread].threadDictionary setObject:@YES forKey:MCPThreadKeepAliveKey];
+    } else {
+        [[NSThread currentThread].threadDictionary removeObjectForKey:MCPThreadKeepAliveKey];
+    }
+}
+
+- (NSString *)connectionHeaderValue {
+    if ([self currentConnectionKeepAlive]) {
+        return [NSString stringWithFormat:@"Connection: keep-alive\r\nKeep-Alive: timeout=%d\r\n", MCP_KEEP_ALIVE_IDLE_MS / 1000];
+    }
+    return @"Connection: close\r\n";
+}
+
 #pragma mark - Server Lifecycle
 
 - (void)performLifecycleSync:(dispatch_block_t)block {
@@ -1002,7 +1181,7 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family      = AF_INET;
     addr.sin_port        = htons(port);
-    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_addr.s_addr = IOSMCPConfiguredLocalOnly() ? htonl(INADDR_LOOPBACK) : INADDR_ANY;
 
     if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         int socketError = errno;
@@ -1204,7 +1383,31 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
 
         dispatch_async(_clientQueue, ^{
             @try {
-                [self handleClient:client listenerPort:listenerPort];
+                while (YES) {
+                    [self handleClient:client listenerPort:listenerPort];
+                    if (![self currentConnectionKeepAlive]) break;
+                    // Keep-alive：在限定空闲时间内等待同一连接上的下一次请求。
+                    struct pollfd waitDescriptor = {
+                        .fd = client,
+                        .events = POLLIN,
+                        .revents = 0
+                    };
+                    int pollResult;
+                    do {
+                        pollResult = poll(&waitDescriptor, 1, MCP_KEEP_ALIVE_IDLE_MS);
+                    } while (pollResult < 0 && errno == EINTR);
+                    if (pollResult <= 0) break;
+                    if (waitDescriptor.revents & POLLNVAL) break;
+                    if ((waitDescriptor.revents & POLLHUP) && !(waitDescriptor.revents & POLLIN)) break;
+                    if (!(waitDescriptor.revents & POLLIN)) break;
+                    // 对端关闭时 recv 返回 0；直接退出循环，避免把 EOF 当成一次坏请求。
+                    char peekByte = 0;
+                    ssize_t peeked;
+                    do {
+                        peeked = recv(client, &peekByte, 1, MSG_PEEK);
+                    } while (peeked < 0 && errno == EINTR);
+                    if (peeked <= 0) break;
+                }
             } @finally {
                 dispatch_sync(self->_lifecycleQueue, ^{
                     NSNumber *registeredSocket = self->_activeClients[clientIdentifier];
@@ -1256,6 +1459,8 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
 - (void)handleClient:(int)clientSocket listenerPort:(uint16_t)listenerPort {
     NSDate *requestStart = [NSDate date];
     NSString *requestLogId = MCPNextLogRequestId();
+    [self setThreadProtocolVersion:nil];
+    [self setConnectionKeepAlive:NO];
 
     char *buffer = malloc(HTTP_BUF_SIZE);
     if (!buffer) return;
@@ -1296,11 +1501,15 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
     NSMutableDictionary *headers = [NSMutableDictionary dictionary];
 
     NSArray *lines = [headerStr componentsSeparatedByString:@"\r\n"];
+    NSString *httpVersion = @"";
     if (lines.count > 0) {
         NSArray *parts = [lines[0] componentsSeparatedByString:@" "];
         if (parts.count >= 2) {
             method = parts[0];
             path = parts[1];
+        }
+        if (parts.count >= 3) {
+            httpVersion = parts[2];
         }
     }
 
@@ -1323,6 +1532,32 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
 
     ssize_t bodyReceived = totalRead - headerEnd;
     NSString *basePath = MCPBasePath(path);
+
+    // 可选 Bearer Token：设置页配置后，所有 HTTP 端点都要求 Authorization: Bearer <token>。
+    NSString *configuredAuthToken = IOSMCPConfiguredAuthToken();
+    if (configuredAuthToken.length > 0) {
+        NSString *authorization = [headers[@"authorization"] isKindOfClass:[NSString class]] ? headers[@"authorization"] : @"";
+        NSString *bearerPrefix = @"Bearer ";
+        BOOL authorized = NO;
+        if (authorization.length > bearerPrefix.length &&
+            [[authorization substringToIndex:bearerPrefix.length] caseInsensitiveCompare:bearerPrefix] == NSOrderedSame) {
+            NSString *presented = [[authorization substringFromIndex:bearerPrefix.length]
+                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            authorized = MCPConstantTimeEquals(presented, configuredAuthToken);
+        }
+        if (!authorized) {
+            [self setConnectionKeepAlive:NO];
+            [MCPLogger log:@"http_auth_failed req=%@ sock=%d method=%@ path=%@",
+             requestLogId, clientSocket, method ?: @"<nil>", basePath ?: @"<nil>"];
+            [self sendErrorResponse:clientSocket
+                              status:401
+                             message:@"Unauthorized: missing or invalid Bearer token"
+                        requestLogId:requestLogId];
+            free(buffer);
+            return;
+        }
+    }
+
     BOOL suppressSuccessfulHealthLog = [method isEqualToString:@"GET"] && [basePath isEqualToString:@"/health"];
     if (!suppressSuccessfulHealthLog) {
         [MCPLogger log:@"http_request req=%@ sock=%d method=%@ path=%@ contentLength=%ld transferEncoding=%@ protocolVersion=%@ initialBodyBytes=%ld",
@@ -1346,7 +1581,15 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
             return;
         }
         [self setNegotiatedProtocolVersion:protocolVersionHeader];
+        [self setThreadProtocolVersion:protocolVersionHeader];
     }
+
+    // 仅对固定长度的 POST /mcp 启用 keep-alive；其它端点保持一次连接一个请求。
+    NSString *connectionValue = [headers[@"connection"] lowercaseString] ?: @"";
+    BOOL http11 = [httpVersion isEqualToString:@"HTTP/1.1"];
+    BOOL keepAliveRequested = [connectionValue containsString:@"keep-alive"] || (http11 && ![connectionValue containsString:@"close"]);
+    BOOL persistentSupported = [method isEqualToString:@"POST"] && [basePath isEqualToString:@"/mcp"] && !chunkedBody;
+    [self setConnectionKeepAlive:(keepAliveRequested && persistentSupported)];
 
     // Route request
     if ([method isEqualToString:@"POST"] && [basePath isEqualToString:@"/mcp"]) {
@@ -1377,6 +1620,7 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
 
         if (contentLength < 0) contentLength = 0;
         if (contentLength > HTTP_BUF_SIZE - headerEnd - 1) {
+            [self setConnectionKeepAlive:NO];
             [self sendErrorResponse:clientSocket status:413 message:@"MCP request body too large" requestLogId:requestLogId];
             free(buffer);
             return;
@@ -1391,6 +1635,7 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
         buffer[totalRead] = '\0';
 
         if (bodyReceived < contentLength) {
+            [self setConnectionKeepAlive:NO];
             [self sendErrorResponse:clientSocket status:400 message:@"Incomplete MCP request body" requestLogId:requestLogId];
             free(buffer);
             return;
@@ -2041,6 +2286,7 @@ static NSString *MCPLogId(id reqId) {
     NSString *clientProtocolVersion = [params[@"protocolVersion"] isKindOfClass:[NSString class]] ? params[@"protocolVersion"] : nil;
     NSString *negotiatedProtocolVersion = MCPNegotiateProtocolVersion(clientProtocolVersion);
     [self setNegotiatedProtocolVersion:negotiatedProtocolVersion];
+    [self setThreadProtocolVersion:negotiatedProtocolVersion];
 
     return @{
         @"jsonrpc": @"2.0",
@@ -2070,7 +2316,10 @@ static NSString *MCPLogId(id reqId) {
 #pragma mark - MCP: tools/list
 
 - (NSDictionary *)handleToolsList:(id)reqId {
-    NSArray *tools = @[
+    static NSArray *tools = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+    tools = @[
         @{
             @"name": @"press_volume_up",
             @"description": @"Press the volume up button",
@@ -2626,6 +2875,7 @@ static NSString *MCPLogId(id reqId) {
             }
         }
     ];
+    });
 
     return @{
         @"jsonrpc": @"2.0",
@@ -2656,6 +2906,24 @@ static NSString *MCPLogId(id reqId) {
 
     if (!toolName) {
         return [self mcpError:reqId code:-32602 message:@"Missing tool name"];
+    }
+
+    // 任何可能改变屏幕内容的工具调用都丢弃 UI 快照缓存；只读类工具保留缓存命中机会。
+    static NSArray<NSString *> *readOnlyToolPrefixes;
+    static dispatch_once_t readOnlyPrefixOnce;
+    dispatch_once(&readOnlyPrefixOnce, ^{
+        readOnlyToolPrefixes = @[@"get_", @"list_", @"read_", @"describe_", @"screenshot",
+                                 @"ocr_", @"wait_for_", @"query_", @"dump_", @"inspect_"];
+    });
+    BOOL readOnlyTool = NO;
+    for (NSString *prefix in readOnlyToolPrefixes) {
+        if ([toolName hasPrefix:prefix]) {
+            readOnlyTool = YES;
+            break;
+        }
+    }
+    if (!readOnlyTool) {
+        [[AccessibilityManager sharedInstance] invalidateCompactUISnapshotCache];
     }
 
     NSDictionary *lockGuardResponse = [self lockedScreenGuardResponseForTool:toolName reqId:reqId];
@@ -2992,17 +3260,13 @@ static NSString *MCPLogId(id reqId) {
 // maxElements <= 0 时沿用 AccessibilityManager 的默认上限（2000）。
 // 等待类工具只判断元素是否存在，用小上限可以让遍历提前结束，避免每次都走完整棵树。
 - (NSDictionary *)fetchCompactElementsClickableOnly:(BOOL)clickableOnly maxElements:(NSInteger)maxElements {
-    __block NSDictionary *payload = nil;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    [[AccessibilityManager sharedInstance] getCompactUIElementsWithMaxElements:maxElements
-                                                                   visibleOnly:YES
-                                                                 clickableOnly:clickableOnly
-                                                                    completion:^(NSDictionary *result, NSString *error) {
-        payload = result;
-        dispatch_semaphore_signal(sem);
-    }];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
-    return payload;
+    return MCPWaitForAXQuery(10.0, ^MCPAXQueryHandle * _Nonnull(void (^completion)(NSDictionary *, NSString *)) {
+        return [[AccessibilityManager sharedInstance] getCompactUIElementsWithMaxElements:maxElements
+                                                                              visibleOnly:YES
+                                                                            clickableOnly:clickableOnly
+                                                                                  timeout:10.0
+                                                                               completion:completion];
+    }, NULL);
 }
 
 // Parse the common element-matching args shared by the three tools.
@@ -3546,59 +3810,21 @@ static NSString *MCPLogId(id reqId) {
     NSInteger maxElements = (NSInteger)maxElementsValue;
     NSInteger limit = (NSInteger)limitValue;
 
-    __block NSDictionary *payload;
-    __block NSString *err = nil;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-
     NSInteger compactMaxElements = limit > 0 ? limit : maxElements;
-    [[AccessibilityManager sharedInstance] getCompactUIElementsWithMaxElements:compactMaxElements
-                                                                   visibleOnly:visibleOnly
-                                                                 clickableOnly:clickableOnly
-                                                                    completion:^(NSDictionary *result, NSString *error) {
-        payload = result;
-        err = error;
-        dispatch_semaphore_signal(sem);
-    }];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+    NSString *err = nil;
+    NSDictionary *payload = MCPWaitForAXQuery(10.0, ^MCPAXQueryHandle * _Nonnull(void (^completion)(NSDictionary *, NSString *)) {
+        return [[AccessibilityManager sharedInstance] getCompactUIElementsWithMaxElements:compactMaxElements
+                                                                              visibleOnly:visibleOnly
+                                                                            clickableOnly:clickableOnly
+                                                                                  timeout:10.0
+                                                                               completion:completion];
+    }, &err);
 
     if (payload) {
         NSDictionary *responsePayload = [self sanitizeUIElementsPayload:payload debug:debug];
         return [self mcpSuccess:reqId structuredContent:responsePayload];
     }
-    NSDictionary *frontmostInfo = [[AccessibilityManager sharedInstance] frontmostApplicationInfo];
-    NSDictionary *metadata = [frontmostInfo[@"metadata"] isKindOfClass:[NSDictionary class]] ? frontmostInfo[@"metadata"] : nil;
-    NSDictionary *accessibilityState = [metadata[@"accessibilityState"] isKindOfClass:[NSDictionary class]] ? metadata[@"accessibilityState"] : nil;
-    NSMutableDictionary *failurePayload = [NSMutableDictionary dictionary];
-    failurePayload[@"ok"] = @NO;
-    failurePayload[@"queryKind"] = @"compact";
-    failurePayload[@"error"] = err ?: @"timeout";
-    if (frontmostInfo.count > 0) {
-        failurePayload[@"frontmostContext"] = frontmostInfo;
-    }
-    if (accessibilityState.count > 0) {
-        failurePayload[@"accessibilityState"] = accessibilityState;
-        NSString *axRuntimeMode = [accessibilityState[@"axRuntimeMode"] isKindOfClass:[NSString class]] ?
-            accessibilityState[@"axRuntimeMode"] :
-            nil;
-        if (axRuntimeMode.length > 0) {
-            failurePayload[@"axRuntimeMode"] = axRuntimeMode;
-        }
-        NSMutableDictionary *summary = [NSMutableDictionary dictionary];
-        NSString *registrar = [accessibilityState[@"recommendedRegistrarProcess"] isKindOfClass:[NSString class]] ?
-            accessibilityState[@"recommendedRegistrarProcess"] :
-            nil;
-        NSNumber *directRegisterLikelyInsufficient = [accessibilityState[@"currentProcessDirectRegisterLikelyInsufficient"] respondsToSelector:@selector(boolValue)] ?
-            accessibilityState[@"currentProcessDirectRegisterLikelyInsufficient"] :
-            nil;
-        NSString *why = [accessibilityState[@"axRuntimeModeExplanation"] isKindOfClass:[NSString class]] ?
-            accessibilityState[@"axRuntimeModeExplanation"] :
-            ([accessibilityState[@"registrarGuidance"] isKindOfClass:[NSString class]] ? accessibilityState[@"registrarGuidance"] : nil);
-        if (axRuntimeMode.length > 0) summary[@"mode"] = axRuntimeMode;
-        if (registrar.length > 0) summary[@"registrar"] = registrar;
-        if (directRegisterLikelyInsufficient) summary[@"directRegisterLikelyInsufficient"] = @([directRegisterLikelyInsufficient boolValue]);
-        if (why.length > 0) summary[@"why"] = why;
-        if (summary.count > 0) failurePayload[@"axRuntimeSummary"] = summary;
-    }
+    NSMutableDictionary *failurePayload = MCPBuildAccessibilityFailurePayload(@"compact", err);
     NSDictionary *responsePayload = [self sanitizeAccessibilityFailurePayload:failurePayload debug:debug];
     return [self mcpSuccess:reqId structuredContent:responsePayload isError:YES];
 }
@@ -3615,56 +3841,19 @@ static NSString *MCPLogId(id reqId) {
     }
 
     CGPoint point = CGPointMake(x, y);
-    __block NSDictionary *element;
-    __block NSString *err = nil;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-
-    [[AccessibilityManager sharedInstance] getElementAtPoint:point completion:^(NSDictionary *result, NSString *error) {
-        element = result;
-        err = error;
-        dispatch_semaphore_signal(sem);
-    }];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+    NSString *err = nil;
+    NSDictionary *element = MCPWaitForAXQuery(10.0, ^MCPAXQueryHandle * _Nonnull(void (^completion)(NSDictionary *, NSString *)) {
+        return [[AccessibilityManager sharedInstance] getElementAtPoint:point
+                                                                timeout:10.0
+                                                             completion:completion];
+    }, &err);
 
     if (element) {
         NSDictionary *responseElement = [self sanitizeElementAtPointPayload:element debug:debug];
         return [self mcpSuccess:reqId structuredContent:responseElement];
     }
-    NSDictionary *frontmostInfo = [[AccessibilityManager sharedInstance] frontmostApplicationInfo];
-    NSDictionary *metadata = [frontmostInfo[@"metadata"] isKindOfClass:[NSDictionary class]] ? frontmostInfo[@"metadata"] : nil;
-    NSDictionary *accessibilityState = [metadata[@"accessibilityState"] isKindOfClass:[NSDictionary class]] ? metadata[@"accessibilityState"] : nil;
-    NSMutableDictionary *failurePayload = [NSMutableDictionary dictionary];
-    failurePayload[@"ok"] = @NO;
-    failurePayload[@"queryKind"] = @"hit_test";
+    NSMutableDictionary *failurePayload = MCPBuildAccessibilityFailurePayload(@"hit_test", err);
     failurePayload[@"queryPoint"] = @{@"x": @((NSInteger)lrint(point.x)), @"y": @((NSInteger)lrint(point.y))};
-    failurePayload[@"error"] = err ?: @"timeout";
-    if (frontmostInfo.count > 0) {
-        failurePayload[@"frontmostContext"] = frontmostInfo;
-    }
-    if (accessibilityState.count > 0) {
-        failurePayload[@"accessibilityState"] = accessibilityState;
-        NSString *axRuntimeMode = [accessibilityState[@"axRuntimeMode"] isKindOfClass:[NSString class]] ?
-            accessibilityState[@"axRuntimeMode"] :
-            nil;
-        if (axRuntimeMode.length > 0) {
-            failurePayload[@"axRuntimeMode"] = axRuntimeMode;
-        }
-        NSMutableDictionary *summary = [NSMutableDictionary dictionary];
-        NSString *registrar = [accessibilityState[@"recommendedRegistrarProcess"] isKindOfClass:[NSString class]] ?
-            accessibilityState[@"recommendedRegistrarProcess"] :
-            nil;
-        NSNumber *directRegisterLikelyInsufficient = [accessibilityState[@"currentProcessDirectRegisterLikelyInsufficient"] respondsToSelector:@selector(boolValue)] ?
-            accessibilityState[@"currentProcessDirectRegisterLikelyInsufficient"] :
-            nil;
-        NSString *why = [accessibilityState[@"axRuntimeModeExplanation"] isKindOfClass:[NSString class]] ?
-            accessibilityState[@"axRuntimeModeExplanation"] :
-            ([accessibilityState[@"registrarGuidance"] isKindOfClass:[NSString class]] ? accessibilityState[@"registrarGuidance"] : nil);
-        if (axRuntimeMode.length > 0) summary[@"mode"] = axRuntimeMode;
-        if (registrar.length > 0) summary[@"registrar"] = registrar;
-        if (directRegisterLikelyInsufficient) summary[@"directRegisterLikelyInsufficient"] = @([directRegisterLikelyInsufficient boolValue]);
-        if (why.length > 0) summary[@"why"] = why;
-        if (summary.count > 0) failurePayload[@"axRuntimeSummary"] = summary;
-    }
     NSDictionary *responsePayload = [self sanitizeAccessibilityFailurePayload:failurePayload debug:debug];
     return [self mcpSuccess:reqId structuredContent:responsePayload isError:YES];
 }
@@ -3736,16 +3925,13 @@ static NSString *MCPLogId(id reqId) {
     }
 
     // Accessibility elements (reuse compact crawl)
-    __block NSDictionary *uiPayload = nil;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    [[AccessibilityManager sharedInstance] getCompactUIElementsWithMaxElements:0
-                                                                   visibleOnly:YES
-                                                                 clickableOnly:clickableOnly
-                                                                    completion:^(NSDictionary *result, NSString *error) {
-        uiPayload = result;
-        dispatch_semaphore_signal(sem);
-    }];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+    NSDictionary *uiPayload = MCPWaitForAXQuery(10.0, ^MCPAXQueryHandle * _Nonnull(void (^completion)(NSDictionary *, NSString *)) {
+        return [[AccessibilityManager sharedInstance] getCompactUIElementsWithMaxElements:0
+                                                                              visibleOnly:YES
+                                                                            clickableOnly:clickableOnly
+                                                                                  timeout:10.0
+                                                                               completion:completion];
+    }, NULL);
 
     NSArray *elements = [uiPayload[@"elements"] isKindOfClass:[NSArray class]] ? uiPayload[@"elements"] : @[];
     NSMutableArray *outElements = [NSMutableArray array];
@@ -4595,8 +4781,18 @@ static BOOL MCPSetSystemBrightness(CGFloat brightness) {
 }
 
 - (NSDictionary *)mcpSuccess:(id)reqId structuredContent:(NSDictionary *)structuredContent isError:(BOOL)isError {
+    NSString *jsonText = [self jsonTextForDictionary:structuredContent ?: @{}];
+    if (![self activeClientSupportsStructuredContent]) {
+        // 2025-03-26 clients only understand content[].text.
+        return [self mcpSuccess:reqId text:jsonText isError:isError];
+    }
+    if (jsonText.length > MCP_STRUCTURED_TEXT_DUPLICATE_LIMIT) {
+        // 大响应不再同时发送完整 JSON 文本镜像，避免体积与序列化翻倍；协议允许客户端直接读取 structuredContent。
+        NSString *pointer = [NSString stringWithFormat:@"[structured result: %lu bytes in structuredContent; text mirror omitted]", (unsigned long)jsonText.length];
+        return [self mcpSuccess:reqId text:pointer structuredContent:structuredContent isError:isError];
+    }
     return [self mcpSuccess:reqId
-                       text:[self jsonTextForDictionary:structuredContent ?: @{}]
+                       text:jsonText
           structuredContent:structuredContent
                     isError:isError];
 }
@@ -4604,7 +4800,7 @@ static BOOL MCPSetSystemBrightness(CGFloat brightness) {
 - (NSDictionary *)mcpSuccess:(id)reqId text:(NSString *)text structuredContent:(NSDictionary *)structuredContent isError:(BOOL)isError {
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
     result[@"content"] = @[@{@"type": @"text", @"text": text ?: @""}];
-    if ([structuredContent isKindOfClass:[NSDictionary class]]) {
+    if ([structuredContent isKindOfClass:[NSDictionary class]] && [self activeClientSupportsStructuredContent]) {
         result[@"structuredContent"] = structuredContent;
     }
     if (isError) result[@"isError"] = @YES;
@@ -4634,14 +4830,14 @@ static BOOL MCPSetSystemBrightness(CGFloat brightness) {
     }
 
     NSString *response = [NSString stringWithFormat:
-        @"HTTP/1.1 %d OK\r\n"
+        @"HTTP/1.1 %d %@\r\n"
         @"Content-Type: application/json\r\n"
         @"Content-Length: %lu\r\n"
         @"Mcp-Session-Id: %@\r\n"
         @"MCP-Protocol-Version: %@\r\n"
-        @"Connection: close\r\n"
+        @"%@"
         @"\r\n",
-        status, (unsigned long)jsonData.length, _sessionId, [self negotiatedProtocolVersion]];
+        status, MCPHTTPReasonPhrase(status), (unsigned long)jsonData.length, _sessionId, [self negotiatedProtocolVersion], [self connectionHeaderValue]];
 
     NSMutableData *responseData = [NSMutableData dataWithData:[response dataUsingEncoding:NSUTF8StringEncoding]];
     [responseData appendData:jsonData];
@@ -4695,10 +4891,13 @@ static BOOL MCPSetSystemBrightness(CGFloat brightness) {
         @"HTTP/1.1 %d %@\r\n"
         @"Content-Type: application/json\r\n"
         @"Content-Length: %lu\r\n"
+        @"%@"
         @"MCP-Protocol-Version: %@\r\n"
-        @"Connection: close\r\n"
+        @"%@"
         @"\r\n",
-        status, statusText, (unsigned long)jsonData.length, [self negotiatedProtocolVersion]];
+        status, statusText, (unsigned long)jsonData.length,
+        (status == 401 ? @"WWW-Authenticate: Bearer realm=\"ios-mcp\"\r\n" : @""),
+        [self negotiatedProtocolVersion], [self connectionHeaderValue]];
 
     NSMutableData *responseData = [NSMutableData dataWithData:[header dataUsingEncoding:NSUTF8StringEncoding]];
     [responseData appendData:jsonData];
@@ -4724,9 +4923,9 @@ static BOOL MCPSetSystemBrightness(CGFloat brightness) {
         @"Content-Length: %lu\r\n"
         @"Allow: %@\r\n"
         @"MCP-Protocol-Version: %@\r\n"
-        @"Connection: close\r\n"
+        @"%@"
         @"\r\n",
-        (unsigned long)jsonData.length, allowedMethods ?: @"POST", [self negotiatedProtocolVersion]];
+        (unsigned long)jsonData.length, allowedMethods ?: @"POST", [self negotiatedProtocolVersion], [self connectionHeaderValue]];
 
     NSMutableData *responseData = [NSMutableData dataWithData:[header dataUsingEncoding:NSUTF8StringEncoding]];
     [responseData appendData:jsonData];
@@ -4743,13 +4942,13 @@ static BOOL MCPSetSystemBrightness(CGFloat brightness) {
 
 - (void)sendEmptyResponse:(int)socket status:(int)status requestLogId:(NSString *)requestLogId {
     NSString *response = [NSString stringWithFormat:
-        @"HTTP/1.1 %d Accepted\r\n"
+        @"HTTP/1.1 %d %@\r\n"
         @"Content-Length: 0\r\n"
         @"Mcp-Session-Id: %@\r\n"
         @"MCP-Protocol-Version: %@\r\n"
-        @"Connection: close\r\n"
+        @"%@"
         @"\r\n",
-        status, _sessionId, [self negotiatedProtocolVersion]];
+        status, MCPHTTPReasonPhrase(status), _sessionId, [self negotiatedProtocolVersion], [self connectionHeaderValue]];
 
     NSData *data = [response dataUsingEncoding:NSUTF8StringEncoding];
     if (requestLogId.length > 0) {
