@@ -1,7 +1,7 @@
-#import "../OCRManager.h"
-#import "../VisionOCREngine.h"
-#import "../PaddleOCRManager.h"
-#import "../MCPLogger.h"
+#import "../src/ocr/OCRManager.h"
+#import "../src/ocr/VisionOCREngine.h"
+#import "../src/ocr/PaddleOCRManager.h"
+#import "../src/common/MCPLogger.h"
 #include <assert.h>
 
 // Test doubles ONLY in this test binary: production router is compiled unchanged.

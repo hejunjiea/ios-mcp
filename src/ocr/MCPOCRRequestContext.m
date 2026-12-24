@@ -47,6 +47,9 @@
     @synchronized([MCPOCRRequestContext requests]) {
         if (_key && [MCPOCRRequestContext requests][_key] == self) [[MCPOCRRequestContext requests] removeObjectForKey:_key];
     }
-    [NSThread.currentThread.threadDictionary removeObjectForKey:@"MCPOCRRequestContext"];
+    NSMutableDictionary *threadDictionary = NSThread.currentThread.threadDictionary;
+    if (threadDictionary[@"MCPOCRRequestContext"] == self) {
+        [threadDictionary removeObjectForKey:@"MCPOCRRequestContext"];
+    }
 }
 @end

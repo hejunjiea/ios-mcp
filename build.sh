@@ -4,21 +4,45 @@ set -euo pipefail
 ROOT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 cd "$ROOT_DIR"
 
+# 自动定位 theos：
+# - 若外部环境变量 THEOS 有效（其 makefiles 目录存在），尊重它；
+# - 若未设置或指向不存在的目录（例如误设成 ~/theos），按常见安装位置探测，
+#   优先 /opt/theos，其次 ~/theos、/var/theos。
+# 这样不依赖某个终端是否 source 过 .zshrc，避免 common.mk 找不到。
+if [[ -z "${THEOS:-}" || ! -d "${THEOS}/makefiles" ]]; then
+  for candidate in /opt/theos "$HOME/theos" /var/theos; do
+    if [[ -d "$candidate/makefiles" ]]; then
+      export THEOS="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -z "${THEOS:-}" || ! -d "${THEOS}/makefiles" ]]; then
+  print -u2 "找不到 theos（makefiles 目录不存在）。请设置 THEOS 为你的 theos 安装路径，例如 /opt/theos。"
+  exit 1
+fi
+print "==> 使用 theos: ${THEOS}"
+
 OUTPUT_DIR="${ROOT_DIR}/packages"
 mkdir -p "$OUTPUT_DIR"
 
 latest_package_after() {
-  local stamp_file="$1"
-  find "${ROOT_DIR}/packages" -maxdepth 1 -type f -name '*.deb' -newer "${stamp_file}" -print | sort | tail -n 1
+  local stamp_file="$1" package
+  for package in "$OUTPUT_DIR"/*.deb(.Nom); do
+    if [[ "$package" -nt "$stamp_file" ]]; then
+      print -r -- "$package"
+      return
+    fi
+  done
 }
 
 choose_scheme() {
   while true; do
     print ""
     print "请选择构建方案:"
-    print "  1) rootful"
-    print "  2) rootless"
-    print "  3) roothide"
+    print "  1) rootful（有根）"
+    print "  2) rootless（无根）"
+    print "  3) roothide（隐根）"
     read 'choice?输入编号: '
 
     case "$choice" in
@@ -70,6 +94,68 @@ choose_package_type() {
   done
 }
 
+choose_action() {
+  INSTALL_AFTER_BUILD=0
+  while true; do
+    print ""
+    print "请选择构建完成后的操作:"
+    print "  1) 仅生成 deb（默认）"
+    print "  2) 生成 deb 并安装到设备（SSH）"
+    if ! read 'choice?输入编号 [1]: '; then
+      print ""
+      return
+    fi
+    case "${choice:-1}" in
+      1) return ;;
+      2) INSTALL_AFTER_BUILD=1; return ;;
+      *) print "无效输入，请重新选择。" ;;
+    esac
+  done
+}
+
+configure_device() {
+  command -v ssh >/dev/null
+  command -v scp >/dev/null
+  while true; do
+    read 'DEVICE_HOST?设备 IP 或 SSH 主机名: '
+    if [[ "$DEVICE_HOST" =~ '^[a-zA-Z0-9][a-zA-Z0-9._-]*$' ]]; then
+      break
+    fi
+    print "请输入有效的 IPv4 地址或主机名，不要包含用户名、端口或空格。"
+  done
+  while true; do
+    read 'DEVICE_PORT?SSH 端口 [22；USB 转发可填 2222]: '
+    DEVICE_PORT="${DEVICE_PORT:-22}"
+    if [[ "$DEVICE_PORT" == <-> && ${#DEVICE_PORT} -le 5 ]] &&
+       (( 10#$DEVICE_PORT >= 1 && 10#$DEVICE_PORT <= 65535 )); then
+      break
+    fi
+    print "端口必须为 1 到 65535。"
+  done
+  print "将使用 mobile@${DEVICE_HOST}:${DEVICE_PORT}，通过 sudo 安装本次构建的 deb。"
+  print "SSH 和 sudo 密码由终端交互输入，不保存到脚本。"
+}
+
+install_selected_package() {
+  local remote_dir
+  local destination="mobile@${DEVICE_HOST}"
+  local ssh_options=(-p "$DEVICE_PORT" -o ConnectTimeout=10)
+  remote_dir="$(ssh "${ssh_options[@]}" "$destination" 'mktemp -d /tmp/ios-mcp.XXXXXXXX' </dev/tty)" || return 1
+  if [[ ! "$remote_dir" =~ '^/tmp/ios-mcp\.[a-zA-Z0-9]+$' ]]; then
+    print -u2 "设备未返回有效的临时目录，停止安装。"
+    return 1
+  fi
+  scp -P "$DEVICE_PORT" -o ConnectTimeout=10 "$BUILT_DEB" "${destination}:${remote_dir}/package.deb" </dev/tty || return 1
+  print "==> 安装中；如提示 sudo 密码，请输入设备的 sudo 密码。"
+  print "安装脚本可能触发 respring；本脚本不会额外重启设备或 SpringBoard。"
+  if ! ssh -tt "${ssh_options[@]}" "$destination" \
+      "sudo dpkg -i '${remote_dir}/package.deb' && rm -f '${remote_dir}/package.deb' && rmdir '${remote_dir}'" </dev/tty; then
+    print -u2 "安装未确认成功，请检查设备状态。远端临时包可能保留在 ${remote_dir}/package.deb。"
+    return 1
+  fi
+  print "设备安装命令已成功完成。"
+}
+
 build_subprojects() {
   print ""
   print "==> 编译子项目..."
@@ -116,11 +202,23 @@ build_selected_package() {
     exit 1
   fi
 
+  BUILT_DEB="$deb"
   print ""
   print "构建完成:"
-  print "  ${deb}"
+  print -r -- "  ${BUILT_DEB}"
 }
 
 choose_scheme
 choose_package_type
+choose_action
+if (( INSTALL_AFTER_BUILD )); then
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    print -u2 "安装模式需要交互终端，请直接运行 ./build.sh；仅打包仍支持管道输入。"
+    exit 1
+  fi
+  configure_device
+fi
 build_selected_package
+if (( INSTALL_AFTER_BUILD )); then
+  install_selected_package
+fi

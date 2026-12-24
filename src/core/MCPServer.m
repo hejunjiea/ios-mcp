@@ -678,6 +678,26 @@ static NSArray<NSDictionary *> *MCPMatchingElements(NSDictionary *payload,
     return matches;
 }
 
+// 判断 compact payload 是否因为触达 maxElements 上限而被截断。
+// 不能用 elements 数量判断：elements 是可见/可点击过滤后的子集，可能远少于实际遍历的节点数。
+// serialized_candidate_count 由抓取逻辑在达到 limit 时停止累加，因此 >= limit 即代表"还有节点没扫到"。
+static BOOL MCPCompactPayloadHitElementLimit(NSDictionary *payload) {
+    if (![payload isKindOfClass:[NSDictionary class]]) return NO;
+
+    id limitValue = payload[@"numeric_max_elements"];
+    NSInteger limit = [limitValue isKindOfClass:[NSNumber class]] ? [limitValue integerValue] : 0;
+    if (limit <= 0) return NO;
+
+    id serializedValue = payload[@"serialized_candidate_count"];
+    if ([serializedValue isKindOfClass:[NSNumber class]]) {
+        return [serializedValue integerValue] >= limit;
+    }
+
+    // 兼容没有该字段的旧载荷：退化为比较 elements 数量。
+    NSArray *elements = [payload[@"elements"] isKindOfClass:[NSArray class]] ? payload[@"elements"] : nil;
+    return elements.count >= (NSUInteger)limit;
+}
+
 // Compact summary of an element for tool responses (no internal AX noise).
 static NSDictionary *MCPElementSummary(NSDictionary *element) {
     NSMutableDictionary *s = [NSMutableDictionary dictionary];
@@ -2042,7 +2062,7 @@ static NSString *MCPLogId(id reqId) {
                     @"httpHeader": @"MCP-Protocol-Version"
                 }
             },
-            @"instructions": @"Use ios-mcp to inspect and operate the connected iPhone.\n\nGetting started: call get_frontmost_app, get_screen_info, get_ui_elements, and screenshot to understand the current device state. get_screen_info includes device_state when SpringBoard exposes it. If locked is true, screen_on is false, the screenshot looks like the Lock Screen, or UI elements are from SpringBoard/Lock Screen, do not continue normal app automation until the device is awake/unlocked.\n\nLock screen handling: a single press_home only wakes or advances the Lock Screen and must not be treated as reaching the Home screen. Use wake_and_home when the device may be locked/off. The equivalent manual sequence is Power then Home when the screen is off, or Home twice when the Lock Screen is already visible. After wake_and_home, verify with screenshot/get_ui_elements/get_frontmost_app before continuing. The server enforces a lock guard: while locked or screen_off, interactive and mutating tools are blocked; only observation and recovery tools are allowed.\n\nTouch and gestures: use screen point coordinates for tap_screen, swipe_screen, long_press, double_tap, and drag_and_drop. There is a single coordinate space: screenshots are returned at point size (one image pixel = one screen point), and get_ui_elements/tap_element/ocr_screen also report points, so coordinates from any of them are passed to the touch tools unchanged — never divide by the Retina scale. drag_and_drop accepts either fromX/fromY/toX/toY for a straight drag, or points for a path where the first point is pressed and the last point is released. For Flutter or custom-rendered apps, accessibility may expose only a container such as FlutterView; use screenshot plus coordinates in that case.\n\nText input: use input_text first for fast bulk text through system keyboard events. If input_text returns isError or reports failure/timeout, immediately retry the same text with type_text; do not repeat input_text. Use type_text for character-by-character input and press_key for special keys (enter, delete, tab, etc.).\n\nHardware buttons: press_home, press_power, press_volume_up, press_volume_down, toggle_mute, wake_and_home.\n\nClipboard: get_clipboard and set_clipboard to read/write clipboard contents.\n\nScreenshot: the screenshot tool returns MCP image content, not text — result.content[0].data contains the base64 JPEG payload and result.content[0].mimeType is image/jpeg. The image is point-sized, so coordinates measured on it are valid tap_screen coordinates directly.\n\nApp management: launch_app, kill_app, list_apps, list_running_apps, get_frontmost_app. launch_app waits until the target app is actually frontmost before returning, so do not immediately re-issue redundant foreground checks unless you need to verify a later transition. To install an IPA, TIPA or DEB from the computer, first upload raw file bytes to POST /upload_file (for example: curl -H 'X-Filename: app.ipa' --data-binary @app.ipa http://device-ip:<server-port>/upload_file or curl -H 'X-Filename: package.deb' --data-binary @package.deb http://device-ip:<server-port>/upload_file). The upload response returns a device path under /var/mobile/Library/Caches/ios-mcp-uploads; pass that path to install_app. To install an IPA, TIPA or DEB already on the phone, call install_app directly with its device path. TIPA files use the same IPA install flow. Unsigned or fakesigned IPAs are supported. DEB installs use dpkg and restart SpringBoard after installation succeeds. To uninstall an app, use list_apps to find the bundle_id, then call uninstall_app. To uninstall a DEB package, call uninstall_app with package_id; DEB removal uses dpkg and restarts SpringBoard after success.\n\nDevice control: get_brightness/set_brightness, get_volume/set_volume, open_url (supports http/https and URL schemes like tel://, prefs:root=WIFI, etc.).\n\nDevice info: get_device_info for model, iOS version, battery, storage, memory, and jailbreak type/package information. Pass debug=true only when diagnosing installation integrity to include bundled helper executable status.\n\nHealth checks: avoid shell brace expansion such as for i in {1..30}; ios-mcp commands often run under /bin/sh where that may execute only once. Use seq or a while loop, and use at least --connect-timeout 3 plus --max-time 5 for /health.\n\nShell: run_command to execute shell commands on the device (timeout default 10s, max 30s).\n\nReverse engineering and debugging: get_app_info returns an installed app's bundle path, data container (sandbox) path, App Group container paths, executable path, version, and entitlements — call it first to locate files. list_dir, read_file, and write_file operate on the device filesystem and fall back to the privileged mcp-root helper for protected paths (other apps' sandboxes, system dirs). read_file returns utf8 for text and base64 for binary; it is capped (default 512KB), so for large or binary files use GET /download_file?path=<device-path> to stream the full file (for example: curl 'http://device-ip:<server-port>/download_file?path=/var/mobile/...' -o out.bin). get_syslog captures the live unified system log across all processes (the stream Console.app shows) for a few seconds — it is a live capture, so trigger the activity you want to observe during the window. get_crash_logs lists crash reports (filter by bundle_id), and read_crash_log returns a single report's full text. write_file is blocked while the device is locked or the screen is off."
+            @"instructions": @"Use ios-mcp to inspect and operate the connected iPhone.\n\nGetting started: call get_frontmost_app, get_screen_info, get_ui_elements, and screenshot to understand the current device state. get_screen_info includes device_state when SpringBoard exposes it. If locked is true, screen_on is false, the screenshot looks like the Lock Screen, or UI elements are from SpringBoard/Lock Screen, do not continue normal app automation until the device is awake/unlocked.\n\nLock screen handling: a single press_home only wakes or advances the Lock Screen and must not be treated as reaching the Home screen. Use wake_and_home when the device may be locked/off. The equivalent manual sequence is Power then Home when the screen is off, or Home twice when the Lock Screen is already visible. After wake_and_home, verify with screenshot/get_ui_elements/get_frontmost_app before continuing. The server enforces a lock guard: while locked or screen_off, interactive and mutating tools are blocked; only observation and recovery tools are allowed.\n\nTouch and gestures: use screen point coordinates for tap_screen, swipe_screen, long_press, double_tap, and drag_and_drop. There is a single coordinate space: screenshots are returned at point size (one image pixel = one screen point), and get_ui_elements/tap_element/ocr_screen also report points, so coordinates from any of them are passed to the touch tools unchanged — never divide by the Retina scale. drag_and_drop accepts either fromX/fromY/toX/toY for a straight drag, or points for a path where the first point is pressed and the last point is released. For Flutter or custom-rendered apps, accessibility may expose only a container such as FlutterView; use screenshot plus coordinates in that case.\n\nText input: use input_text first for fast bulk text through system keyboard events. If input_text or type_text reports failure or timeout, inspect the focused field before sending any additional text. Input may have been dispatched partially or may still be pending. Use type_text for character-by-character input and press_key for special keys (enter, delete, tab, etc.).\n\nHardware buttons: press_home, press_power, press_volume_up, press_volume_down, toggle_mute, wake_and_home.\n\nClipboard: get_clipboard and set_clipboard to read/write clipboard contents.\n\nScreenshot: the screenshot tool returns MCP image content, not text — result.content[0].data contains the base64 JPEG payload and result.content[0].mimeType is image/jpeg. The image is point-sized, so coordinates measured on it are valid tap_screen coordinates directly.\n\nApp management: launch_app, kill_app, list_apps, list_running_apps, get_frontmost_app. launch_app waits until the target app is actually frontmost before returning, so do not immediately re-issue redundant foreground checks unless you need to verify a later transition. To install an IPA, TIPA or DEB from the computer, first upload raw file bytes to POST /upload_file (for example: curl -H 'X-Filename: app.ipa' --data-binary @app.ipa http://device-ip:<server-port>/upload_file or curl -H 'X-Filename: package.deb' --data-binary @package.deb http://device-ip:<server-port>/upload_file). The upload response returns a device path under /var/mobile/Library/Caches/ios-mcp-uploads; pass that path to install_app. To install an IPA, TIPA or DEB already on the phone, call install_app directly with its device path. TIPA files use the same IPA install flow. Unsigned or fakesigned IPAs are supported. DEB installs use dpkg and restart SpringBoard after installation succeeds. To uninstall an app, use list_apps to find the bundle_id, then call uninstall_app. To uninstall a DEB package, call uninstall_app with package_id; DEB removal uses dpkg and restarts SpringBoard after success.\n\nDevice control: get_brightness/set_brightness, get_volume/set_volume, open_url (supports http/https and URL schemes like tel://, prefs:root=WIFI, etc.).\n\nDevice info: get_device_info for model, iOS version, battery, storage, memory, and jailbreak type/package information. Pass debug=true only when diagnosing installation integrity to include bundled helper executable status.\n\nHealth checks: avoid shell brace expansion such as for i in {1..30}; ios-mcp commands often run under /bin/sh where that may execute only once. Use seq or a while loop, and use at least --connect-timeout 3 plus --max-time 5 for /health.\n\nShell: run_command to execute shell commands on the device (timeout default 10s, max 30s).\n\nReverse engineering and debugging: get_app_info returns an installed app's bundle path, data container (sandbox) path, App Group container paths, executable path, version, and entitlements — call it first to locate files. list_dir, read_file, and write_file operate on the device filesystem and fall back to the privileged mcp-root helper for protected paths (other apps' sandboxes, system dirs). read_file returns utf8 for text and base64 for binary; it is capped (default 512KB), so for large or binary files use GET /download_file?path=<device-path> to stream the full file (for example: curl 'http://device-ip:<server-port>/download_file?path=/var/mobile/...' -o out.bin). get_syslog captures the live unified system log across all processes (the stream Console.app shows) for a few seconds — it is a live capture, so trigger the activity you want to observe during the window. get_crash_logs lists crash reports (filter by bundle_id), and read_crash_log returns a single report's full text. write_file is blocked while the device is locked or the screen is off."
         }
     };
 }
@@ -2332,7 +2352,7 @@ static NSString *MCPLogId(id reqId) {
         // ---- Text input tools ----
         @{
             @"name": @"input_text",
-            @"description": @"Input text into the focused text field through system keyboard events (fast, bulk input). If this fails or times out, retry once with type_text using the same text.",
+            @"description": @"Input text into the focused text field through system keyboard events (fast, bulk input). On failure or timeout, check the focused field before sending more text.",
             @"inputSchema": @{
                 @"type": @"object",
                 @"properties": @{
@@ -2966,9 +2986,15 @@ static NSString *MCPLogId(id reqId) {
 
 // Synchronously fetch the current compact UI elements payload (clickableOnly optional).
 - (NSDictionary *)fetchCompactElementsClickableOnly:(BOOL)clickableOnly {
+    return [self fetchCompactElementsClickableOnly:clickableOnly maxElements:0];
+}
+
+// maxElements <= 0 时沿用 AccessibilityManager 的默认上限（2000）。
+// 等待类工具只判断元素是否存在，用小上限可以让遍历提前结束，避免每次都走完整棵树。
+- (NSDictionary *)fetchCompactElementsClickableOnly:(BOOL)clickableOnly maxElements:(NSInteger)maxElements {
     __block NSDictionary *payload = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    [[AccessibilityManager sharedInstance] getCompactUIElementsWithMaxElements:0
+    [[AccessibilityManager sharedInstance] getCompactUIElementsWithMaxElements:maxElements
                                                                    visibleOnly:YES
                                                                  clickableOnly:clickableOnly
                                                                     completion:^(NSDictionary *result, NSString *error) {
@@ -3076,13 +3102,27 @@ static NSString *MCPLogId(id reqId) {
     if (timeoutMs > 30000) timeoutMs = 30000;
     if (intervalMs < 100) intervalMs = 100;
 
+    // 浅探测：等待场景只需要判断元素是否存在，先用较小的节点上限抓一次；
+    // 只有当结果达到上限、可能有节点未被扫描到时才回退到完整上限，保证不漏元素。
+    static const NSInteger kMCPWaitProbeMaxElements = 400;
+    // 指数退避上限：默认 1 秒；用户显式指定更大间隔时尊重用户设置。
+    const double maxIntervalMs = MAX(intervalMs, 1000.0);
+
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutMs / 1000.0];
     NSDate *start = [NSDate date];
     NSDictionary *lastMatch = nil;
+    double currentIntervalMs = intervalMs;
 
     while (1) {
-        NSDictionary *payload = [self fetchCompactElementsClickableOnly:NO];
+        NSDictionary *payload = [self fetchCompactElementsClickableOnly:NO
+                                                            maxElements:kMCPWaitProbeMaxElements];
         NSArray<NSDictionary *> *matches = MCPMatchingElements(payload, text, exact, type, NO, YES);
+
+        if (matches.count == 0 && MCPCompactPayloadHitElementLimit(payload)) {
+            payload = [self fetchCompactElementsClickableOnly:NO maxElements:0];
+            matches = MCPMatchingElements(payload, text, exact, type, NO, YES);
+        }
+
         BOOL present = (matches.count > 0);
         lastMatch = present ? matches.firstObject : nil;
 
@@ -3102,7 +3142,9 @@ static NSString *MCPLogId(id reqId) {
         }
 
         if ([[NSDate date] compare:deadline] != NSOrderedAscending) break;
-        usleep((useconds_t)(intervalMs * 1000));
+        usleep((useconds_t)(currentIntervalMs * 1000));
+        // 指数退避：100→200→400→800→1000，避免后段持续做全树遍历。
+        currentIntervalMs = MIN(currentIntervalMs * 2.0, maxIntervalMs);
     }
 
     NSInteger waited = (NSInteger)([[NSDate date] timeIntervalSinceDate:start] * 1000.0);
@@ -3768,7 +3810,9 @@ static NSString *MCPLogId(id reqId) {
         err = error;
         dispatch_semaphore_signal(sem);
     }];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
+        return [self mcpSuccess:reqId text:@"Input timed out and may still complete. Check the focused field before sending more text." isError:YES];
+    }
 
     if (ok) {
         return [self mcpSuccess:reqId text:[NSString stringWithFormat:@"Input %lu characters", (unsigned long)text.length]];
@@ -3798,7 +3842,9 @@ static NSString *MCPLogId(id reqId) {
     }];
     // Timeout: text.length * delayMs + buffer
     NSTimeInterval timeout = (text.length * (delayMs > 0 ? delayMs : 50)) / 1000.0 + 5.0;
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) {
+        return [self mcpSuccess:reqId text:@"Typing timed out and may still complete. Check the focused field before sending more text." isError:YES];
+    }
 
     if (ok) {
         NSString *msg = [NSString stringWithFormat:@"Typed %lu characters", (unsigned long)text.length];

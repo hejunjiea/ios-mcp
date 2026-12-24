@@ -204,13 +204,21 @@ static NSString *FSModeOctal(mode_t mode) {
 
     NSData *data = nil;
     if ([encoding isEqualToString:@"base64"]) {
-        data = [[NSData alloc] initWithBase64EncodedString:content options:NSDataBase64DecodingIgnoreUnknownCharacters];
+        NSArray<NSString *> *parts = [content componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        data = [[NSData alloc] initWithBase64EncodedString:[parts componentsJoinedByString:@""] options:0];
         if (!data) {
             if (error) *error = @"content is not valid base64";
             return nil;
         }
+    } else if (encoding.length == 0 || [encoding isEqualToString:@"utf8"]) {
+        data = [content dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data) {
+            if (error) *error = @"content is not valid UTF-8";
+            return nil;
+        }
     } else {
-        data = [content dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+        if (error) *error = @"encoding must be utf8 or base64";
+        return nil;
     }
 
     NSString *resolved = FSResolvePath(path);

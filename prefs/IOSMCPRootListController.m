@@ -6,8 +6,8 @@
 #import <spawn.h>
 #include <string.h>
 #include <roothide.h>
-#import "../IOSMCPPreferences.h"
-#import "../MCPLogger.h"
+#import "../src/common/IOSMCPPreferences.h"
+#import "../src/common/MCPLogger.h"
 
 @interface IOSMCPRootListController () <UIGestureRecognizerDelegate, UITextFieldDelegate>
 

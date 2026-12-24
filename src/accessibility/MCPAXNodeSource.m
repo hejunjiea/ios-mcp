@@ -1,6 +1,7 @@
 #import "MCPAXNodeSource.h"
 #import "ScreenManager.h"
 #import "MCPAXAttributeBridge.h"
+#import "MCPAXGeometry.h"
 #import "AXPrivate.h"
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
@@ -101,6 +102,7 @@ static BOOL MCPAXNodeCopyAXValue(id object, int expectedType, void *outValue) {
 }
 
 static NSDictionary *MCPAXNodeFrameDictionary(CGRect frame) {
+    if (!MCPAXRectFitsInt(frame)) return nil;
     return @{
         @"x": @((int)CGRectGetMinX(frame)),
         @"y": @((int)CGRectGetMinY(frame)),
@@ -110,6 +112,7 @@ static NSDictionary *MCPAXNodeFrameDictionary(CGRect frame) {
 }
 
 static NSDictionary *MCPAXNodePointDictionary(CGPoint point) {
+    if (!MCPAXPointFitsInt(point)) return nil;
     return @{
         @"x": @((int)lrint(point.x)),
         @"y": @((int)lrint(point.y))
@@ -207,53 +210,8 @@ static NSDictionary *MCPAXNodePipelineProbeValueSummary(id value) {
 
 static BOOL MCPAXNodeCGRectFromObject(id object, CGRect *frame) {
     if (!object || !frame) return NO;
-
-    if ([object isKindOfClass:[NSValue class]]) {
-        @try {
-            *frame = [object CGRectValue];
-            return YES;
-        } @catch (__unused NSException *exception) {
-        }
-    }
-
-    CGRect axFrame = CGRectZero;
-    if (MCPAXNodeCopyAXValue(object, 3, &axFrame)) {
-        *frame = axFrame;
-        return YES;
-    }
-
-    if ([object isKindOfClass:[NSDictionary class]]) {
-        NSDictionary *dict = object;
-        NSNumber *x = dict[@"x"] ?: dict[@"X"];
-        NSNumber *y = dict[@"y"] ?: dict[@"Y"];
-        NSNumber *width = dict[@"width"] ?: dict[@"Width"];
-        NSNumber *height = dict[@"height"] ?: dict[@"Height"];
-        if (x && y && width && height) {
-            *frame = CGRectMake(x.doubleValue, y.doubleValue, width.doubleValue, height.doubleValue);
-            return YES;
-        }
-    }
-
-    if ([object isKindOfClass:[NSString class]]) {
-        CGRect parsed = CGRectFromString(object);
-        if (!CGRectEqualToRect(parsed, CGRectZero) || [object containsString:@"0"]) {
-            *frame = parsed;
-            return YES;
-        }
-    }
-
-    if ([object isKindOfClass:[NSArray class]]) {
-        NSArray *values = object;
-        if (values.count >= 4) {
-            *frame = CGRectMake([values[0] doubleValue],
-                                [values[1] doubleValue],
-                                [values[2] doubleValue],
-                                [values[3] doubleValue]);
-            return YES;
-        }
-    }
-
-    return NO;
+    if (MCPAXNodeCopyAXValue(object, 3, frame)) return MCPAXRectFitsInt(*frame);
+    return MCPAXReadRect(object, frame);
 }
 
 static BOOL MCPAXNodeFrameValueHasVisibleArea(id object) {
@@ -264,48 +222,8 @@ static BOOL MCPAXNodeFrameValueHasVisibleArea(id object) {
 
 static BOOL MCPAXNodeCGPointFromObject(id object, CGPoint *point) {
     if (!object || !point) return NO;
-
-    if ([object isKindOfClass:[NSValue class]]) {
-        @try {
-            *point = [object CGPointValue];
-            return YES;
-        } @catch (__unused NSException *exception) {
-        }
-    }
-
-    CGPoint axPoint = CGPointZero;
-    if (MCPAXNodeCopyAXValue(object, 1, &axPoint)) {
-        *point = axPoint;
-        return YES;
-    }
-
-    if ([object isKindOfClass:[NSDictionary class]]) {
-        NSDictionary *dict = object;
-        NSNumber *x = dict[@"x"] ?: dict[@"X"];
-        NSNumber *y = dict[@"y"] ?: dict[@"Y"];
-        if (x && y) {
-            *point = CGPointMake(x.doubleValue, y.doubleValue);
-            return YES;
-        }
-    }
-
-    if ([object isKindOfClass:[NSArray class]]) {
-        NSArray *values = object;
-        if (values.count >= 2) {
-            *point = CGPointMake([values[0] doubleValue], [values[1] doubleValue]);
-            return YES;
-        }
-    }
-
-    if ([object isKindOfClass:[NSString class]]) {
-        CGPoint parsed = CGPointFromString(object);
-        if (!CGPointEqualToPoint(parsed, CGPointZero) || [object containsString:@"0"]) {
-            *point = parsed;
-            return YES;
-        }
-    }
-
-    return NO;
+    if (MCPAXNodeCopyAXValue(object, 1, point)) return MCPAXPointFitsInt(*point);
+    return MCPAXReadPoint(object, point);
 }
 
 static id MCPAXNodeMsgSendObject(id target, SEL selector) {

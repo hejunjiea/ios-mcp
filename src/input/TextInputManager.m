@@ -421,7 +421,9 @@ static NSArray<NSString *> *textChunks(NSString *text, NSUInteger maxUTF16Units)
 - (BOOL)sendTextUsingUnicodeHID:(NSString *)text
                         delayMs:(NSTimeInterval)delayMs
            characterByCharacter:(BOOL)characterByCharacter
+              dispatchedAnyChunk:(BOOL *)dispatchedAnyChunk
                            error:(NSString **)error {
+    *dispatchedAnyChunk = NO;
     NSUInteger chunkSize = characterByCharacter ? 1 : 64;
     NSArray<NSString *> *chunks = textChunks(text, chunkSize);
     if (chunks.count == 0) {
@@ -439,6 +441,7 @@ static NSArray<NSString *> *textChunks(NSString *text, NSUInteger maxUTF16Units)
             return NO;
         }
 
+        *dispatchedAnyChunk = YES;
         if (delay > 0) {
             usleep(delay);
         }
@@ -455,8 +458,17 @@ static NSArray<NSString *> *textChunks(NSString *text, NSUInteger maxUTF16Units)
 
     dispatch_async(_inputQueue, ^{
         NSString *unicodeError = nil;
-        if ([self sendTextUsingUnicodeHID:text delayMs:0 characterByCharacter:NO error:&unicodeError]) {
+        BOOL dispatchedAnyChunk = NO;
+        if ([self sendTextUsingUnicodeHID:text delayMs:0 characterByCharacter:NO
+                            dispatchedAnyChunk:&dispatchedAnyChunk error:&unicodeError]) {
             if (completion) completion(YES, nil);
+            return;
+        }
+
+        // Replaying the entire string would duplicate the chunks already sent.
+        if (dispatchedAnyChunk) {
+            if (completion) completion(NO, [NSString stringWithFormat:@"Text partially dispatched: %@. Check the field before sending more text.",
+                                            unicodeError ?: @"unknown error"]);
             return;
         }
 
@@ -481,8 +493,17 @@ static NSArray<NSString *> *textChunks(NSString *text, NSUInteger maxUTF16Units)
 
     dispatch_async(_inputQueue, ^{
         NSString *unicodeError = nil;
-        if ([self sendTextUsingUnicodeHID:text delayMs:delayMs characterByCharacter:YES error:&unicodeError]) {
+        BOOL dispatchedAnyChunk = NO;
+        if ([self sendTextUsingUnicodeHID:text delayMs:delayMs characterByCharacter:YES
+                            dispatchedAnyChunk:&dispatchedAnyChunk error:&unicodeError]) {
             if (completion) completion(YES, @"Used IOHID Unicode text events");
+            return;
+        }
+
+        // Replaying the entire string would duplicate the chunks already sent.
+        if (dispatchedAnyChunk) {
+            if (completion) completion(NO, [NSString stringWithFormat:@"Text partially dispatched: %@. Check the field before sending more text.",
+                                            unicodeError ?: @"unknown error"]);
             return;
         }
 

@@ -13,9 +13,21 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = ios-mcp
 BUNDLE_NAME = iosmcpprefs
 
-ios-mcp_FILES = Tweak.x MCPServer.m MCPLogger.m HIDManager.m ScreenManager.m ClipboardManager.m AppManager.m AccessibilityManager.m TextInputManager.m FileSystemManager.m LogManager.m OCRManager.m MCPProcessUtil.m MCPAXQueryContext.m MCPAXRemoteContextResolver.m MCPUIElementSerializer.m MCPUIElementsFacade.m MCPAXAttributeBridge.m MCPAXNodeSource.m
-ios-mcp_FILES += VisionOCREngine.m PaddleOCRManager.m MCPOCRRequestContext.m
-ios-mcp_CFLAGS = -fobjc-arc -Wno-unused-function -Wno-deprecated-declarations
+MCP_SOURCE_DIRS = core common accessibility input screen clipboard apps filesystem logs ocr private
+MCP_HEADER_FLAGS = $(foreach dir,$(MCP_SOURCE_DIRS),-I$(THEOS_PROJECT_DIR)/src/$(dir))
+
+ios-mcp_FILES = src/core/Tweak.x src/core/MCPServer.m \
+    src/common/MCPLogger.m src/common/MCPProcessUtil.m \
+    src/input/HIDManager.m src/input/TextInputManager.m \
+    src/screen/ScreenManager.m src/clipboard/ClipboardManager.m \
+    src/apps/AppManager.m src/filesystem/FileSystemManager.m src/logs/LogManager.m \
+    src/accessibility/AccessibilityManager.m src/accessibility/MCPAXQueryContext.m \
+    src/accessibility/MCPAXRemoteContextResolver.m src/accessibility/MCPUIElementSerializer.m \
+    src/accessibility/MCPUIElementsFacade.m src/accessibility/MCPAXAttributeBridge.m \
+    src/accessibility/MCPAXNodeSource.m \
+    src/ocr/OCRManager.m src/ocr/VisionOCREngine.m src/ocr/PaddleOCRManager.m \
+    src/ocr/MCPOCRRequestContext.m
+ios-mcp_CFLAGS = -fobjc-arc -Wno-unused-function -Wno-deprecated-declarations $(MCP_HEADER_FLAGS)
 ios-mcp_FRAMEWORKS = IOKit UIKit CoreGraphics QuartzCore MobileCoreServices AVFoundation Security Vision
 
 ifeq ($(THEOS_PACKAGE_SCHEME),roothide)
@@ -26,8 +38,8 @@ else ifeq ($(THEOS_PACKAGE_SCHEME),rootless)
     ios-mcp_CFLAGS += -DMCP_ROOTLESS=1
 endif
 
-iosmcpprefs_FILES = prefs/IOSMCPRootListController.m prefs/IOSMCPQRCodeCell.m prefs/IOSMCPLocalization.m MCPLogger.m
-iosmcpprefs_CFLAGS = -fobjc-arc
+iosmcpprefs_FILES = prefs/IOSMCPRootListController.m prefs/IOSMCPQRCodeCell.m prefs/IOSMCPLocalization.m src/common/MCPLogger.m
+iosmcpprefs_CFLAGS = -fobjc-arc -I$(THEOS_PROJECT_DIR)/src/common
 iosmcpprefs_FRAMEWORKS = UIKit CoreGraphics
 iosmcpprefs_PRIVATE_FRAMEWORKS = Preferences
 iosmcpprefs_LDFLAGS = -F$(THEOS)/sdks/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks

@@ -1,4 +1,4 @@
-#import "../MCPOCRRequestContext.h"
+#import "../src/ocr/MCPOCRRequestContext.h"
 #include <assert.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -20,6 +20,16 @@ int main(void) {
         context = [MCPOCRRequestContext beginRequest:@1 session:@"a" socket:-1];
         context.deadline = NSProcessInfo.processInfo.systemUptime - 1;
         assert(context.shouldStop); [context finish];
+        MCPOCRRequestContext *finished = [MCPOCRRequestContext beginRequest:@2 session:@"a" socket:-1];
+        [finished finish];
+        MCPOCRRequestContext *active = [MCPOCRRequestContext beginRequest:@2 session:@"a" socket:-1];
+        assert(active && [MCPOCRRequestContext current] == active);
+        [finished finish];
+        assert([MCPOCRRequestContext current] == active);
+        [MCPOCRRequestContext cancelRequest:@2 session:@"a"];
+        assert(active.shouldStop);
+        [active finish];
+        assert(![MCPOCRRequestContext current]);
         puts("PASS cancellation context: session/typed ID isolation, duplicate IDs, cancellation, disconnect, deadline, cleanup");
     }
 }

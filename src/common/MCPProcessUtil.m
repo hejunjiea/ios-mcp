@@ -106,144 +106,21 @@ BOOL MCPRunProcess(NSString *launchPath,
                    int *exitCode,
                    NSString **errorMessage) {
     if (output) *output = @"";
-    if (exitCode) *exitCode = -1;
-    if (errorMessage) *errorMessage = nil;
 
-    if (!launchPath.length) {
-        if (errorMessage) *errorMessage = @"Empty launch path";
+    NSData *captured = nil;
+    BOOL truncated = NO;
+    if (!MCPRunProcessData(launchPath, arguments, environmentOverrides, timeout, maxOutputBytes,
+                           &captured, &truncated, exitCode, errorMessage)) {
         return NO;
     }
 
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm isExecutableFileAtPath:launchPath]) {
-        if (errorMessage) *errorMessage = [NSString stringWithFormat:@"Executable not found: %@", launchPath];
-        return NO;
-    }
-
-    int pipeFDs[2] = {-1, -1};
-    if (pipe(pipeFDs) != 0) {
-        if (errorMessage) *errorMessage = [NSString stringWithFormat:@"pipe failed: %s", strerror(errno)];
-        return NO;
-    }
-
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_adddup2(&actions, pipeFDs[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, pipeFDs[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, pipeFDs[0]);
-    posix_spawn_file_actions_addclose(&actions, pipeFDs[1]);
-
-    NSMutableArray<NSString *> *argvStrings = [NSMutableArray arrayWithObject:launchPath.lastPathComponent ?: launchPath];
-    if (arguments.count > 0) {
-        [argvStrings addObjectsFromArray:arguments];
-    }
-
-    char **argv = MCPCreateCStringArray(argvStrings);
-    if (!argv) {
-        close(pipeFDs[0]);
-        close(pipeFDs[1]);
-        posix_spawn_file_actions_destroy(&actions);
-        if (errorMessage) *errorMessage = @"Failed to allocate argv";
-        return NO;
-    }
-
-    char **envp = environ;
-    NSUInteger envCount = 0;
-    NSDictionary<NSString *, NSString *> *baseEnvironment = [[NSProcessInfo processInfo] environment] ?: @{};
-    NSMutableDictionary<NSString *, NSString *> *mergedEnvironment = nil;
-    if (environmentOverrides.count > 0) {
-        mergedEnvironment = [NSMutableDictionary dictionaryWithDictionary:baseEnvironment];
-        [mergedEnvironment addEntriesFromDictionary:environmentOverrides];
-
-        NSMutableArray<NSString *> *envStrings = [NSMutableArray arrayWithCapacity:mergedEnvironment.count];
-        [mergedEnvironment enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, BOOL *stop) {
-            [envStrings addObject:[NSString stringWithFormat:@"%@=%@", key, value ?: @""]];
-        }];
-        envCount = envStrings.count;
-        envp = MCPCreateCStringArray(envStrings);
-        if (!envp) {
-            MCPFreeCStringArray(argv, argvStrings.count);
-            close(pipeFDs[0]);
-            close(pipeFDs[1]);
-            posix_spawn_file_actions_destroy(&actions);
-            if (errorMessage) *errorMessage = @"Failed to allocate environment";
-            return NO;
+    if (output) {
+        NSString *text = [[NSString alloc] initWithData:captured encoding:NSUTF8StringEncoding];
+        if (!text) {
+            text = [[NSString alloc] initWithData:captured encoding:NSISOLatin1StringEncoding] ?: @"(binary output)";
         }
+        *output = truncated ? [text stringByAppendingString:@"\n... (output truncated)"] : text;
     }
-
-    pid_t pid = 0;
-    posix_spawnattr_t attr;
-    MCPInitSpawnAttributes(&attr);
-    int spawnStatus = posix_spawn(&pid, launchPath.fileSystemRepresentation, &actions, &attr, argv, envp);
-    posix_spawnattr_destroy(&attr);
-
-    MCPFreeCStringArray(argv, argvStrings.count);
-    if (environmentOverrides.count > 0) {
-        MCPFreeCStringArray(envp, envCount);
-    }
-    posix_spawn_file_actions_destroy(&actions);
-    close(pipeFDs[1]);
-
-    if (spawnStatus != 0) {
-        close(pipeFDs[0]);
-        if (errorMessage) *errorMessage = [NSString stringWithFormat:@"posix_spawn failed for %@: %s", launchPath, strerror(spawnStatus)];
-        return NO;
-    }
-
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block NSMutableData *captured = [NSMutableData data];
-    __block NSString *capturedOutput = @"";
-    __block int localExitCode = -1;
-    __block BOOL truncated = NO;
-    int readFD = pipeFDs[0];
-
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        char buffer[4096];
-        ssize_t bytesRead = 0;
-
-        while ((bytesRead = read(readFD, buffer, sizeof(buffer))) > 0) {
-            NSUInteger remaining = maxOutputBytes > captured.length ? (maxOutputBytes - captured.length) : 0;
-            if (remaining > 0) {
-                NSUInteger chunk = (NSUInteger)MIN((NSUInteger)bytesRead, remaining);
-                [captured appendBytes:buffer length:chunk];
-            }
-            if (captured.length >= maxOutputBytes) {
-                truncated = YES;
-            }
-        }
-
-        close(readFD);
-
-        int status = 0;
-        if (waitpid(pid, &status, 0) > 0) {
-            if (WIFEXITED(status)) {
-                localExitCode = WEXITSTATUS(status);
-            } else if (WIFSIGNALED(status)) {
-                localExitCode = 128 + WTERMSIG(status);
-            }
-        }
-
-        capturedOutput = [[NSString alloc] initWithData:captured encoding:NSUTF8StringEncoding];
-        if (!capturedOutput) {
-            capturedOutput = [[NSString alloc] initWithData:captured encoding:NSISOLatin1StringEncoding] ?: @"(binary output)";
-        }
-        if (truncated) {
-            capturedOutput = [capturedOutput stringByAppendingString:@"\n... (output truncated)"];
-        }
-
-        dispatch_semaphore_signal(sem);
-    });
-
-    long waitResult = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(timeout, 0.1) * NSEC_PER_SEC)));
-    if (waitResult != 0) {
-        kill(pid, SIGKILL);
-        if (errorMessage) *errorMessage = [NSString stringWithFormat:@"Command timed out after %.0fs", timeout];
-        return NO;
-    }
-
-    if (output) *output = capturedOutput ?: @"";
-    if (exitCode) *exitCode = localExitCode;
     return YES;
 }
 
@@ -351,15 +228,17 @@ BOOL MCPRunProcessData(NSString *launchPath,
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         char buffer[4096];
-        ssize_t bytesRead = 0;
+        for (;;) {
+            ssize_t bytesRead = read(readFD, buffer, sizeof(buffer));
+            if (bytesRead < 0 && errno == EINTR) continue;
+            if (bytesRead <= 0) break;
 
-        while ((bytesRead = read(readFD, buffer, sizeof(buffer))) > 0) {
             NSUInteger remaining = maxOutputBytes > captured.length ? (maxOutputBytes - captured.length) : 0;
             if (remaining > 0) {
                 NSUInteger chunk = (NSUInteger)MIN((NSUInteger)bytesRead, remaining);
                 [captured appendBytes:buffer length:chunk];
             }
-            if (captured.length >= maxOutputBytes) {
+            if ((NSUInteger)bytesRead > remaining) {
                 truncated = YES;
             }
         }
@@ -367,7 +246,11 @@ BOOL MCPRunProcessData(NSString *launchPath,
         close(readFD);
 
         int status = 0;
-        if (waitpid(pid, &status, 0) > 0) {
+        pid_t waited;
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        if (waited > 0) {
             if (WIFEXITED(status)) {
                 localExitCode = WEXITSTATUS(status);
             } else if (WIFSIGNALED(status)) {

@@ -35,6 +35,8 @@ _/*
 **/obj/*
 .claude
 .codex/
+# Local build/test workspace (PaddleOCR sources, venvs, probes); never commit
+.codex-session-data/
 
 # Rebuilt, SHA256-verified PaddleOCR dependencies (sources/lockfiles remain tracked).
 /third_party/paddleocr/runtime/

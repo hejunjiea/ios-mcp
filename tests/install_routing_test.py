@@ -136,7 +136,7 @@ int main(int argc, const char **argv) {
 '''
 
 def main():
-    source = (ROOT / 'AppManager.m').read_text()
+    source = (ROOT / 'src/apps/AppManager.m').read_text()
     begin = source.index('- (BOOL)installApp:')
     end = source.index('\n- (NSString *)bundleIdFromIPA:', begin)
     method = source[begin:end]

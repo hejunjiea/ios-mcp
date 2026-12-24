@@ -21,6 +21,9 @@ mcp-ldid_CFLAGS += -I$(MCP_LDID_SOURCE_DIR) -I$(MCP_LDID_VENDOR_DIR)/usr/include
 mcp-ldid_CCFLAGS += -std=c++11 -stdlib=libc++ -I$(MCP_LDID_SOURCE_DIR) -I$(MCP_LDID_VENDOR_DIR)/usr/include -fvisibility=hidden -Wno-vla-cxx-extension -Wno-unused-but-set-variable -Wno-unused-function -DLDID_VERSION=\"$(MCP_LDID_VERSION)\"
 mcp-ldid_LDFLAGS += $(MCP_LDID_VENDOR_DIR)/usr/lib/libcrypto.a $(MCP_LDID_VENDOR_DIR)/usr/lib/libplist-2.0.a
 mcp-ldid_LIBRARIES = xml2 z iconv
+ifeq ($(THEOS_PACKAGE_SCHEME),roothide)
+    mcp-ldid_LIBRARIES += roothide
+endif
 mcp-ldid_INSTALL_PATH = /usr/bin
 mcp-ldid_USE_MODULES = 0
 

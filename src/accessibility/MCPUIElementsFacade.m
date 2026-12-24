@@ -34,6 +34,7 @@
 
 - (NSDictionary *)elementAtPoint:(CGPoint)point
                            error:(NSString **)error {
+    if (error) *error = nil;
     MCPAXQueryContext *context = [self.contextResolver frontmostContext];
     if (context.pid <= 0) {
         if (error) *error = @"Cannot determine frontmost app PID";
@@ -42,20 +43,22 @@
 
     NSMutableArray<NSString *> *errors = [NSMutableArray array];
     NSMutableArray<NSString *> *attemptedProviders = [NSMutableArray array];
-    NSDictionary *rawElement = nil;
 
     if (self.directElementProvider) {
         [attemptedProviders addObject:@"direct_ax"];
         @try {
             NSString *directError = nil;
-            rawElement = self.directElementProvider(context, point, &directError);
+            NSDictionary *rawElement = self.directElementProvider(context, point, &directError);
             if (rawElement) {
                 NSDictionary *normalizedElement = [self.serializer normalizedElementFromRawElement:rawElement context:context point:point];
-                return [self decorateResult:normalizedElement
-                               providerUsed:@"direct_ax"
-                         attemptedProviders:attemptedProviders
-                             providerErrors:errors
-                                  queryKind:@"hit_test"];
+                if ([normalizedElement isKindOfClass:NSDictionary.class]) {
+                    return [self decorateResult:normalizedElement
+                                   providerUsed:@"direct_ax"
+                             attemptedProviders:attemptedProviders
+                                 providerErrors:errors
+                                      queryKind:@"hit_test"];
+                }
+                [errors addObject:@"direct_ax=Provider returned an invalid UI element"];
             }
             if (directError.length > 0) {
                 [errors addObject:[NSString stringWithFormat:@"direct_ax=%@", directError]];

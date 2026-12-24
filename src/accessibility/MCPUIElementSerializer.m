@@ -2,50 +2,10 @@
 #import "MCPAXQueryContext.h"
 #import <UIKit/UIKit.h>
 
-static BOOL MCPUIRectFromObject(id object, CGRect *frame) {
-    if (!object || !frame) return NO;
-
-    if ([object isKindOfClass:[NSValue class]]) {
-        @try {
-            *frame = [object CGRectValue];
-            return YES;
-        } @catch (__unused NSException *exception) {
-        }
-    }
-
-    if ([object isKindOfClass:[NSDictionary class]]) {
-        NSDictionary *dict = object;
-        NSNumber *x = dict[@"x"] ?: dict[@"X"];
-        NSNumber *y = dict[@"y"] ?: dict[@"Y"];
-        NSNumber *width = dict[@"width"] ?: dict[@"Width"];
-        NSNumber *height = dict[@"height"] ?: dict[@"Height"];
-        if (x && y && width && height) {
-            *frame = CGRectMake(x.doubleValue, y.doubleValue, width.doubleValue, height.doubleValue);
-            return YES;
-        }
-    }
-
-    if ([object isKindOfClass:[NSString class]]) {
-        CGRect parsed = CGRectFromString(object);
-        if (!CGRectEqualToRect(parsed, CGRectZero) || [object containsString:@"0"]) {
-            *frame = parsed;
-            return YES;
-        }
-    }
-
-    if ([object isKindOfClass:[NSArray class]]) {
-        NSArray *values = object;
-        if (values.count >= 4) {
-            *frame = CGRectMake([values[0] doubleValue],
-                                [values[1] doubleValue],
-                                [values[2] doubleValue],
-                                [values[3] doubleValue]);
-            return YES;
-        }
-    }
-
-    return NO;
-}
+#import "MCPAXGeometry.h"
+#include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
 
 static NSDictionary *MCPUIFrameDictionary(CGRect frame) {
     return @{
@@ -67,18 +27,45 @@ static NSString *MCPUICompactFrameString(NSDictionary *frame) {
 
 static NSNumber *MCPUIUnsignedNumberFromValue(id value) {
     if (!value || value == NSNull.null) return nil;
-    if ([value isKindOfClass:[NSNumber class]]) return value;
+    if ([value isKindOfClass:NSDecimalNumber.class]) {
+        value = [value stringValue];
+    } else if ([value isKindOfClass:NSNumber.class]) {
+        NSNumber *number = value;
+        char type = number.objCType[0];
+        if (type == 'f' || type == 'd') {
+            double raw = number.doubleValue;
+            if (!(raw >= 0 && raw < 0x1p64) || trunc(raw) != raw) return nil;
+            return @((unsigned long long)raw);
+        }
+        if ([number compare:@0] == NSOrderedAscending) return nil;
+        return @(number.unsignedLongLongValue);
+    }
     if ([value isKindOfClass:[NSString class]]) {
         NSString *stringValue = [(NSString *)value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (stringValue.length == 0) return nil;
+        const char *text = stringValue.UTF8String;
+        if (!text || !*text || *text == '-') return nil;
+
         BOOL isHex = [stringValue hasPrefix:@"0x"] || [stringValue hasPrefix:@"0X"];
-        unsigned long long parsed = isHex ? strtoull(stringValue.UTF8String, NULL, 16) : strtoull(stringValue.UTF8String, NULL, 10);
+        char *end = NULL;
+        errno = 0;
+        unsigned long long parsed = strtoull(text, &end, isHex ? 16 : 10);
+        if (errno == ERANGE || end == text ||
+            (NSUInteger)(end - text) != [stringValue lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) return nil;
         return @(parsed);
     }
     if ([value respondsToSelector:@selector(unsignedLongLongValue)]) {
         return @([value unsignedLongLongValue]);
     }
     return nil;
+}
+
+static uint32_t MCPUIFirstPositiveIdentifier(id value, id alias, uint32_t inherited, uint32_t fallback) {
+    unsigned long long candidate = MCPUIUnsignedNumberFromValue(value).unsignedLongLongValue;
+    if (candidate > 0 && candidate <= UINT32_MAX) return (uint32_t)candidate;
+
+    candidate = MCPUIUnsignedNumberFromValue(alias).unsignedLongLongValue;
+    if (candidate > 0 && candidate <= UINT32_MAX) return (uint32_t)candidate;
+    return inherited > 0 ? inherited : fallback;
 }
 
 static NSString *MCPUIPrimarySemanticLabel(NSDictionary *node) {
@@ -139,7 +126,7 @@ static NSDictionary<NSString *, NSString *> *MCPUIInferredElementTypeInfo(NSDict
     NSArray<NSString *> *traitNames = MCPUITraitNames(node[@"traits"]);
     NSArray *children = [node[@"children"] isKindOfClass:[NSArray class]] ? node[@"children"] : nil;
     NSNumber *childCount = MCPUIUnsignedNumberFromValue(node[@"child_count"]) ?: @0;
-    BOOL hasChildren = children.count > 0 || childCount.integerValue > 0;
+    BOOL hasChildren = children.count > 0 || childCount.unsignedLongLongValue > 0;
     BOOL hittable = [node[@"hittable"] respondsToSelector:@selector(boolValue)] ? [node[@"hittable"] boolValue] : NO;
     BOOL isRemoteElement = [node[@"is_remote_element"] respondsToSelector:@selector(boolValue)] ? [node[@"is_remote_element"] boolValue] : NO;
     BOOL hasContainerHints = (node[@"container_type"] != nil) || ([node[@"container_types"] isKindOfClass:[NSArray class]] && [node[@"container_types"] count] > 0);
@@ -308,14 +295,13 @@ static void MCPUIRefineChildrenSemantics(NSMutableDictionary *node) {
 - (NSDictionary *)normalizedNodeFromRawNode:(NSDictionary *)rawNode
                                  stablePath:(NSString *)stablePath
                                    parentId:(NSString *)parentId
+                               inheritedPID:(pid_t)inheritedPID
                         inheritedContextId:(uint32_t)inheritedContextId
                         inheritedDisplayId:(uint32_t)inheritedDisplayId
                                 rootSource:(NSString *)rootSource
                                    context:(MCPAXQueryContext *)context;
 
-- (uint32_t)contextIdentifierForNode:(NSDictionary *)node inheritedContextId:(uint32_t)inheritedContextId context:(MCPAXQueryContext *)context;
-- (uint32_t)displayIdentifierForNode:(NSDictionary *)node inheritedDisplayId:(uint32_t)inheritedDisplayId context:(MCPAXQueryContext *)context;
-- (NSString *)elementIdentifierForNode:(NSDictionary *)node stablePath:(NSString *)stablePath context:(MCPAXQueryContext *)context contextId:(uint32_t)contextId;
+- (NSString *)elementIdentifierForNode:(NSDictionary *)node stablePath:(NSString *)stablePath contextId:(uint32_t)contextId;
 - (NSDictionary *)normalizedFrameFromObject:(id)object;
 
 @end
@@ -331,6 +317,7 @@ static void MCPUIRefineChildrenSemantics(NSMutableDictionary *node) {
     NSMutableDictionary *element = [[self normalizedNodeFromRawNode:rawElement
                                                          stablePath:@"hit"
                                                            parentId:nil
+                                                       inheritedPID:context.pid
                                                 inheritedContextId:context.contextId
                                                 inheritedDisplayId:context.displayId
                                                         rootSource:rootSource
@@ -339,10 +326,12 @@ static void MCPUIRefineChildrenSemantics(NSMutableDictionary *node) {
 
     element[@"architecture"] = @"ax_runtime_facade_v1";
     element[@"queryContext"] = [context dictionaryRepresentation];
-    element[@"queryPoint"] = @{
-        @"x": @((int)point.x),
-        @"y": @((int)point.y)
-    };
+    if (MCPAXPointFitsInt(point)) {
+        element[@"queryPoint"] = @{
+            @"x": @((int)point.x),
+            @"y": @((int)point.y)
+        };
+    }
     if (context.metadata.count > 0) {
         element[@"resolverMetadata"] = context.metadata;
         NSDictionary *accessibilityState = [context.metadata[@"accessibilityState"] isKindOfClass:[NSDictionary class]] ?
@@ -368,6 +357,7 @@ static void MCPUIRefineChildrenSemantics(NSMutableDictionary *node) {
 - (NSDictionary *)normalizedNodeFromRawNode:(NSDictionary *)rawNode
                                  stablePath:(NSString *)stablePath
                                    parentId:(NSString *)parentId
+                               inheritedPID:(pid_t)inheritedPID
                         inheritedContextId:(uint32_t)inheritedContextId
                         inheritedDisplayId:(uint32_t)inheritedDisplayId
                                 rootSource:(NSString *)rootSource
@@ -378,6 +368,14 @@ static void MCPUIRefineChildrenSemantics(NSMutableDictionary *node) {
     NSString *role = [node[@"role"] isKindOfClass:[NSString class]] ? node[@"role"] : @"AXElement";
     node[@"role"] = role;
 
+    for (NSString *key in @[@"traits", @"child_count"]) {
+        id value = node[key];
+        NSNumber *number = MCPUIUnsignedNumberFromValue(value);
+        if (!number || (![value isKindOfClass:NSNumber.class] && ![value isKindOfClass:NSString.class])) {
+            node[key] = number;
+        }
+    }
+
     NSArray<NSString *> *traitNames = MCPUITraitNames(node[@"traits"]);
     if (traitNames.count > 0) {
         node[@"trait_names"] = traitNames;
@@ -385,41 +383,42 @@ static void MCPUIRefineChildrenSemantics(NSMutableDictionary *node) {
 
     NSDictionary *frame = [self normalizedFrameFromObject:node[@"frame"]];
     NSDictionary *visibleFrame = [self normalizedFrameFromObject:node[@"visibleFrame"]];
-    if (frame) {
-        node[@"frame"] = frame;
-    }
-    if (visibleFrame) {
-        node[@"visibleFrame"] = visibleFrame;
-    } else if (frame) {
-            node[@"visibleFrame"] = frame;
+    node[@"frame"] = frame;
+    node[@"visibleFrame"] = visibleFrame ?: frame;
+
+    if (![node[@"visible"] respondsToSelector:@selector(boolValue)]) {
+        NSNumber *hidden = [node[@"hidden"] isKindOfClass:[NSNumber class]] ? node[@"hidden"] : nil;
+        node[@"visible"] = @(!hidden.boolValue);
     }
 
-    NSNumber *hidden = [node[@"hidden"] isKindOfClass:[NSNumber class]] ? node[@"hidden"] : nil;
-    if (!node[@"visible"]) {
-        BOOL visible = hidden ? !hidden.boolValue : YES;
-        if (!visible && frame) {
-            visible = ([frame[@"width"] doubleValue] > 0.0 && [frame[@"height"] doubleValue] > 0.0);
-        }
-        node[@"visible"] = @(visible);
-    }
-
-    if (!node[@"hittable"]) {
+    if (![node[@"hittable"] respondsToSelector:@selector(boolValue)]) {
         NSNumber *enabled = [node[@"enabled"] isKindOfClass:[NSNumber class]] ? node[@"enabled"] : nil;
         BOOL hittable = [node[@"visible"] boolValue] && (!enabled || enabled.boolValue);
         node[@"hittable"] = @(hittable);
     }
 
-    uint32_t contextId = [self contextIdentifierForNode:node inheritedContextId:inheritedContextId context:context];
-    uint32_t displayId = [self displayIdentifierForNode:node inheritedDisplayId:inheritedDisplayId context:context];
-    if (contextId > 0) node[@"contextId"] = @(contextId);
-    if (displayId > 0) node[@"displayId"] = @(displayId);
+    unsigned long long reportedPID = MCPUIUnsignedNumberFromValue(node[@"pid"]).unsignedLongLongValue;
+    pid_t nodePID = reportedPID > 0 && reportedPID <= INT_MAX ? (pid_t)reportedPID : inheritedPID;
+    BOOL usesParentProcess = nodePID == inheritedPID;
+    BOOL usesQueryProcess = nodePID == context.pid;
 
-    if (context.pid > 0 && !node[@"pid"]) node[@"pid"] = @(context.pid);
-    if (context.bundleId.length > 0 && !node[@"bundleId"]) node[@"bundleId"] = context.bundleId;
-    if (context.processName.length > 0 && !node[@"processName"]) node[@"processName"] = context.processName;
+    uint32_t contextId = MCPUIFirstPositiveIdentifier(node[@"contextId"], node[@"window_context_id"],
+        usesParentProcess ? inheritedContextId : 0, usesQueryProcess ? context.contextId : 0);
+    uint32_t displayId = MCPUIFirstPositiveIdentifier(node[@"displayId"], node[@"window_display_id"],
+        usesParentProcess ? inheritedDisplayId : 0, usesQueryProcess ? context.displayId : 0);
+    node[@"contextId"] = contextId > 0 ? @(contextId) : nil;
+    node[@"displayId"] = displayId > 0 ? @(displayId) : nil;
+
+    node[@"pid"] = nodePID > 0 ? @(nodePID) : nil;
+    if (![node[@"bundleId"] isKindOfClass:NSString.class] || [node[@"bundleId"] length] == 0) {
+        node[@"bundleId"] = usesQueryProcess && context.bundleId.length > 0 ? context.bundleId : nil;
+    }
+    if (![node[@"processName"] isKindOfClass:NSString.class] || [node[@"processName"] length] == 0) {
+        node[@"processName"] = usesQueryProcess && context.processName.length > 0 ? context.processName : nil;
+    }
 
     node[@"stablePath"] = stablePath ?: @"0";
-    NSString *elementId = [self elementIdentifierForNode:node stablePath:stablePath context:context contextId:contextId];
+    NSString *elementId = [self elementIdentifierForNode:node stablePath:stablePath contextId:contextId];
     node[@"id"] = elementId;
     node[@"element_id"] = elementId;
     if (parentId.length > 0) {
@@ -434,9 +433,16 @@ static void MCPUIRefineChildrenSemantics(NSMutableDictionary *node) {
     }
     if (rootSource.length > 0) semanticContext[@"source"] = rootSource;
     if (context.resolverStrategy.length > 0) semanticContext[@"resolverStrategy"] = context.resolverStrategy;
-    if (context.sceneIdentifier.length > 0) semanticContext[@"sceneIdentifier"] = context.sceneIdentifier;
-    if (contextId > 0) semanticContext[@"contextId"] = @(contextId);
-    if (displayId > 0) semanticContext[@"displayId"] = @(displayId);
+    NSString *scene = [semanticContext[@"sceneIdentifier"] isKindOfClass:NSString.class] ?
+        semanticContext[@"sceneIdentifier"] : nil;
+    if (scene.length == 0) {
+        semanticContext[@"sceneIdentifier"] = usesQueryProcess && context.sceneIdentifier.length > 0 ?
+            context.sceneIdentifier : nil;
+    }
+    uint32_t semanticContextId = contextId ?: MCPUIFirstPositiveIdentifier(semanticContext[@"contextId"], nil, 0, 0);
+    uint32_t semanticDisplayId = displayId ?: MCPUIFirstPositiveIdentifier(semanticContext[@"displayId"], nil, 0, 0);
+    semanticContext[@"contextId"] = semanticContextId > 0 ? @(semanticContextId) : nil;
+    semanticContext[@"displayId"] = semanticDisplayId > 0 ? @(semanticDisplayId) : nil;
 
     NSDictionary<NSString *, NSString *> *typeInfo = MCPUIInferredElementTypeInfo(node);
     NSString *elementType = [typeInfo[@"elementType"] isKindOfClass:[NSString class]] ? typeInfo[@"elementType"] : nil;
@@ -460,6 +466,7 @@ static void MCPUIRefineChildrenSemantics(NSMutableDictionary *node) {
         NSDictionary *normalizedChild = [self normalizedNodeFromRawNode:child
                                                              stablePath:childPath
                                                                parentId:elementId
+                                                           inheritedPID:nodePID
                                                     inheritedContextId:contextId
                                                     inheritedDisplayId:displayId
                                                             rootSource:rootSource
@@ -473,46 +480,12 @@ static void MCPUIRefineChildrenSemantics(NSMutableDictionary *node) {
     return node;
 }
 
-- (uint32_t)contextIdentifierForNode:(NSDictionary *)node inheritedContextId:(uint32_t)inheritedContextId context:(MCPAXQueryContext *)context {
-    id values[] = {
-        node[@"contextId"],
-        node[@"window_context_id"],
-        inheritedContextId > 0 ? @(inheritedContextId) : nil,
-        context.contextId > 0 ? @(context.contextId) : nil
-    };
-    for (NSUInteger idx = 0; idx < sizeof(values) / sizeof(values[0]); idx++) {
-        id value = values[idx];
-        if ([value respondsToSelector:@selector(unsignedIntValue)]) {
-            uint32_t candidate = (uint32_t)[value unsignedIntValue];
-            if (candidate > 0) return candidate;
-        }
-    }
-    return 0;
-}
-
-- (uint32_t)displayIdentifierForNode:(NSDictionary *)node inheritedDisplayId:(uint32_t)inheritedDisplayId context:(MCPAXQueryContext *)context {
-    id values[] = {
-        node[@"displayId"],
-        node[@"window_display_id"],
-        inheritedDisplayId > 0 ? @(inheritedDisplayId) : nil,
-        context.displayId > 0 ? @(context.displayId) : nil
-    };
-    for (NSUInteger idx = 0; idx < sizeof(values) / sizeof(values[0]); idx++) {
-        id value = values[idx];
-        if ([value respondsToSelector:@selector(unsignedIntValue)]) {
-            uint32_t candidate = (uint32_t)[value unsignedIntValue];
-            if (candidate > 0) return candidate;
-        }
-    }
-    return 0;
-}
-
-- (NSString *)elementIdentifierForNode:(NSDictionary *)node stablePath:(NSString *)stablePath context:(MCPAXQueryContext *)context contextId:(uint32_t)contextId {
+- (NSString *)elementIdentifierForNode:(NSDictionary *)node stablePath:(NSString *)stablePath contextId:(uint32_t)contextId {
     NSString *existing = [node[@"id"] isKindOfClass:[NSString class]] ? node[@"id"] : nil;
     if (existing.length > 0) return existing;
 
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    if (context.pid > 0) [parts addObject:[NSString stringWithFormat:@"pid:%d", context.pid]];
+    if (node[@"pid"]) [parts addObject:[NSString stringWithFormat:@"pid:%d", [node[@"pid"] intValue]]];
     if (contextId > 0) [parts addObject:[NSString stringWithFormat:@"ctx:%u", contextId]];
     if (stablePath.length > 0) [parts addObject:[NSString stringWithFormat:@"path:%@", stablePath]];
 
@@ -536,10 +509,12 @@ static void MCPUIRefineChildrenSemantics(NSMutableDictionary *node) {
 }
 
 - (NSDictionary *)normalizedFrameFromObject:(id)object {
-    if ([object isKindOfClass:[NSDictionary class]]) return object;
-
-    CGRect frame = CGRectZero;
-    if (!MCPUIRectFromObject(object, &frame)) return nil;
+    CGRect frame;
+    if (!MCPAXReadRect(object, &frame)) return nil;
+    if ([object isKindOfClass:[NSDictionary class]]) {
+        return @{@"x": @(frame.origin.x), @"y": @(frame.origin.y),
+                 @"width": @(frame.size.width), @"height": @(frame.size.height)};
+    }
     return MCPUIFrameDictionary(frame);
 }
 

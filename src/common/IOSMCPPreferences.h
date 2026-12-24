@@ -18,8 +18,18 @@ static inline BOOL IOSMCPParsePortValue(id value, uint16_t *outPort) {
     BOOL parsedValue = NO;
 
     if ([value isKindOfClass:[NSNumber class]]) {
-        parsed = [(NSNumber *)value longLongValue];
-        parsedValue = YES;
+        NSNumber *number = value;
+        double numericPort = number.doubleValue;
+        if (!(numericPort >= IOS_MCP_MIN_PORT && numericPort <= IOS_MCP_MAX_PORT)) {
+            return NO;
+        }
+        parsed = (long long)numericPort;
+        parsedValue = numericPort == (double)parsed;
+        if (parsedValue && [number isKindOfClass:[NSDecimalNumber class]]) {
+            NSDecimal input = number.decimalValue;
+            NSDecimal integer = [@(parsed) decimalValue];
+            parsedValue = NSDecimalCompare(&input, &integer) == NSOrderedSame;
+        }
     } else if ([value isKindOfClass:[NSString class]]) {
         NSString *text = [(NSString *)value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (text.length > 0) {

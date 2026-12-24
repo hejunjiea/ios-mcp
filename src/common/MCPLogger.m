@@ -42,8 +42,10 @@ static NSString *MCPLoggerSanitizedMessage(NSString *message) {
 
     NSString *clean = [message stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
     clean = [clean stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-    if (clean.length > 4096) {
-        clean = [[clean substringToIndex:4096] stringByAppendingString:@"...<truncated>"];
+    const NSUInteger maximumLength = 4096;
+    if (clean.length > maximumLength) {
+        NSRange boundary = [clean rangeOfComposedCharacterSequenceAtIndex:maximumLength];
+        clean = [[clean substringToIndex:boundary.location] stringByAppendingString:@"...<truncated>"];
     }
     return clean;
 }
@@ -260,11 +262,7 @@ static BOOL MCPLoggerWriteAll(int fd, NSData *data) {
         }
 
         if (currentSize > 0 && currentSize + lineData.length > MCPLoggerMaxBytes) {
-            NSString *oldestPath = [self archivedLogFilePathAtIndex:MCPLoggerMaxArchives];
-            if (unlink(oldestPath.fileSystemRepresentation) < 0 && errno != ENOENT) {
-                MCPLoggerSetLastErrno(@"unlink_previous", errno);
-                operationHadError = YES;
-            }
+            // rename replaces the destination atomically and preserves it on failure.
             for (NSUInteger index = MCPLoggerMaxArchives; index > 1; index--) {
                 NSString *fromPath = [self archivedLogFilePathAtIndex:index - 1];
                 NSString *toPath = [self archivedLogFilePathAtIndex:index];

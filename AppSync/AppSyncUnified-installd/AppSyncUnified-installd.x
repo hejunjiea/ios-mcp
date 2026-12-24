@@ -1,5 +1,10 @@
 #import <Foundation/Foundation.h>
+#ifdef THEOS_PACKAGE_SCHEME_ROOTHIDE
+#import <roothide.h>
+#define ROOT_PATH(path) jbroot(path)
+#else
 #import <rootless.h>
+#endif
 #import <version.h>
 
 #import "cdhash.h"

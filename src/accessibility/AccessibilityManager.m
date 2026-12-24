@@ -193,6 +193,21 @@ static NSNumber *gMCPAXCurrentProcessAppAccessibilityEnabled = nil;
 static NSNumber *gMCPAXCurrentProcessVoiceOverUsageConfirmed = nil;
 static BOOL gMCPAXCurrentProcessDidPrimeDisplayManager = NO;
 
+#pragma mark - 空闲自动恢复（按需激活 + 闲时关闭）
+
+// 这两项记录"系统无障碍开关是不是由本插件打开的"。
+// 只有我们自己打开的，空闲时才会关回去；用户系统原本就开启的无障碍绝对不碰，
+// 否则会破坏用户自己的无障碍设置（功能完整性红线）。
+static BOOL gMCPAXDidEnableAppAccessibility = NO;   // ApplicationAccessibility 是我们打开的
+static BOOL gMCPAXDidConfirmVoiceOverTouch = NO;    // VoiceOverTouch 使用标记是我们确认的
+
+// AX 活动代数：每次 AX 查询/激活都会 +1。
+// 空闲恢复靠它判断"这段时间有没有新活动"，避免在连续操作中途误恢复（性能红线）。
+static NSUInteger gMCPAXActivityGeneration = 0;
+
+// 连续空闲多久没有任何 AX 调用后，自动把系统无障碍关回去（秒）。
+static const NSTimeInterval kMCPAXIdleRestoreDelay = 30.0;
+
 typedef BOOL (*MCPAXSApplicationAccessibilityEnabledFunc)(void);
 typedef void (*MCPAXSApplicationAccessibilitySetEnabledFunc)(BOOL enabled);
 typedef BOOL (*MCPAXSVoiceOverTouchUsageConfirmedFunc)(void);
@@ -418,9 +433,12 @@ static NSDictionary *MCPAXPrimeVoiceOverWorkspaceState(void) {
 
     if (canWriteAppAccessibility && (!canReadAppAccessibility || !appAccessibilityEnabledBefore)) {
         runtime->applicationAccessibilitySetEnabled(YES);
+        // 只有"原本没开、由我们打开"才打标记，空闲时才需要由我们关回去。
+        gMCPAXDidEnableAppAccessibility = YES;
     }
     if (canWriteVoiceOverUsage && (!canReadVoiceOverUsage || !voiceOverUsageConfirmedBefore)) {
         runtime->voiceOverTouchSetUsageConfirmed(YES);
+        gMCPAXDidConfirmVoiceOverTouch = YES;
     }
 
     BOOL appAccessibilityEnabledAfter = canReadAppAccessibility ? runtime->applicationAccessibilityEnabled() : NO;
@@ -444,6 +462,42 @@ static NSDictionary *MCPAXPrimeVoiceOverWorkspaceState(void) {
         status[@"voiceOverUsageConfirmedAfter"] = @(voiceOverUsageConfirmedAfter);
     }
     return status;
+}
+
+/*
+ 空闲自动恢复：把"由本插件打开"的系统无障碍开关关回去。
+
+ 为什么需要它：AX 类工具一旦用过，上面会把 ApplicationAccessibility 全局开关打开。
+ 这是系统级状态——它让 iOS 为每一次 UI 变化都维护无障碍树，SpringBoard 和所有 App
+ 的 CPU 都上升，而且不随你停止调用而消失（一直挂到 respring）。这就是"用一次之后
+ 持续耗电"的根因。这里在空闲时把它关回去，系统即回到低功耗状态。
+
+ 安全约束：
+  - 只动"由我们打开"的那两个标记项；用户自己开的无障碍绝不受影响。
+  - 必须在 _axQueue（串行）上调用，避免和正在进行的 AX 查询竞争。
+  - 保留 AXUIClient 连接不释放：client 连接空闲时不耗 CPU，真正的系统级耗电来自
+    ApplicationAccessibility 全局开关；保留 client 还能让下次激活更快。
+  - 恢复后 axRuntimeMode 变回 inactive，下次查询会自动重新激活（功能完整保留）。
+*/
+static void MCPAXRestoreOwnedAccessibilityState(void) {
+    if (!gMCPAXDidEnableAppAccessibility && !gMCPAXDidConfirmVoiceOverTouch) {
+        return; // 没有"由我们打开"的开关，什么都不做
+    }
+    MCPAXVoiceOverWorkspaceRuntime *runtime = MCPAXResolveVoiceOverWorkspaceRuntime();
+    if (!runtime) return;
+
+    if (gMCPAXDidEnableAppAccessibility && runtime->applicationAccessibilitySetEnabled) {
+        runtime->applicationAccessibilitySetEnabled(NO);
+        gMCPAXDidEnableAppAccessibility = NO;
+        gMCPAXCurrentProcessAppAccessibilityEnabled = @(NO);
+        AX_LOG(@"idle-restore: ApplicationAccessibility -> OFF (was enabled by ios-mcp)");
+    }
+    if (gMCPAXDidConfirmVoiceOverTouch && runtime->voiceOverTouchSetUsageConfirmed) {
+        runtime->voiceOverTouchSetUsageConfirmed(NO);
+        gMCPAXDidConfirmVoiceOverTouch = NO;
+        gMCPAXCurrentProcessVoiceOverUsageConfirmed = @(NO);
+        AX_LOG(@"idle-restore: VoiceOverTouchUsageConfirmed -> OFF (was confirmed by ios-mcp)");
+    }
 }
 
 static void MCPAXPerformOnMainThreadSync(dispatch_block_t block);
@@ -827,6 +881,24 @@ static NSDictionary *MCPAXActivateCurrentProcessAXUIClientBootstrap(BOOL sendCur
 }
 
 
+/*
+ 每次 AX 调用都要"打卡"：活动代数 +1，并排一个空闲检查。
+ 若这段空闲期内又有新的 AX 调用，代数会变，旧的检查块发现代数对不上就直接放弃，
+ 只有"最后一次调用之后连续空闲 kMCPAXIdleRestoreDelay 秒"才会真正执行恢复。
+ 全程在 _axQueue 串行队列上，不会和正在进行的查询打架。
+ 连续操作（如 wait_for_element 轮询、连续 tap_element）时代数一直涨，永远不会误恢复。
+*/
+- (void)mcp_noteAXActivityAndScheduleIdleRestore {
+    gMCPAXActivityGeneration++;
+    NSUInteger generation = gMCPAXActivityGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMCPAXIdleRestoreDelay * NSEC_PER_SEC)),
+                   _axQueue, ^{
+        // 期间有新活动 → 代数变了 → 放弃这次恢复
+        if (generation != gMCPAXActivityGeneration) return;
+        MCPAXRestoreOwnedAccessibilityState();
+    });
+}
+
 - (NSDictionary *)activateVoiceOverRuntimeForContext:(MCPAXQueryContext *)context
                                               reason:(NSString *)reason {
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
@@ -949,6 +1021,7 @@ static NSDictionary *MCPAXActivateCurrentProcessAXUIClientBootstrap(BOOL sendCur
 
     dispatch_async(_axQueue, ^{
         @try {
+            [self mcp_noteAXActivityAndScheduleIdleRestore]; // 打卡：刷新活动代数并排空闲恢复
             MCPAXQueryContext *context = [self->_contextResolver frontmostContext];
             if (!context || context.pid <= 0) {
                 if (completion) completion(nil, @"No frontmost application context available");
@@ -1047,6 +1120,7 @@ static NSDictionary *MCPAXActivateCurrentProcessAXUIClientBootstrap(BOOL sendCur
                completion:(void (^)(NSDictionary *, NSString *))completion {
     dispatch_async(_axQueue, ^{
         @try {
+            [self mcp_noteAXActivityAndScheduleIdleRestore]; // 打卡：刷新活动代数并排空闲恢复
             NSString *facadeError = nil;
             NSDictionary *element = [_uiElementsFacade elementAtPoint:point error:&facadeError];
             if (element) {

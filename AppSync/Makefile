@@ -6,7 +6,7 @@ else
     export TARGET = iphone:clang:latest:13.0
 endif
 export ARCHS = arm64 arm64e
-export DEBUG = 0
+export DEBUG ?= 0
 
 include $(THEOS)/makefiles/common.mk
 
